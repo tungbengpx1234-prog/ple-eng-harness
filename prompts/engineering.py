@@ -22,6 +22,9 @@ DOMAIN_HELPERS_NOTE = """Domain inspection & computation tips (use the pre-probe
 - Word docs & Emails (.docx/.eml): Python python-docx (inspect paragraphs AND tables; preserve template styles) and stdlib email parser for .eml correspondence/addenda.
 - CAD/BIM (.dxf/.ifc/.png): Python ezdxf for DXF layers/polylines/text, ifcopenshell for IFC4 spatial trees/psets/clashes, PIL/numpy for drawing sheet verification.
 - Archives (.zip): Python zipfile (verify exact inner relative paths, non-zero sizes, valid JSON/CSV/XLSX/DOCX/PDF members, zero TODO/TBD placeholders).
+- OFFLINE CONTAINER: There is NO internet access inside the task container. NEVER run pip install, apt-get, or external downloads; use ONLY the pre-installed packages listed in the Workspace Inventory and Python stdlib.
+- BINARY FORMATS: NEVER use write_file to write raw XML or plain text into .docx, .xlsx, .pdf, or .zip files. Always generate them programmatically with Python (python-docx, openpyxl, reportlab, zipfile) and verify they open cleanly.
+- BATCH DISCOVERY: Inspect multiple files/PDFs/spreadsheets with a single Python script in bash rather than dozens of tiny sequential read_file calls, and ALWAYS package required deliverables (especially output/submission.zip) well before hitting the step limit.
 - Units & Physics: always compute in Python with explicit unit comments (SI vs Imperial: mm/m/ft/in, kN/kip/lbf, kPa/MPa/psi, kW/kVA/BTU/h, C/F) and verify conservation/equilibrium/capacity ratios."""
 
 MCP_DIRECT_NOTE = """

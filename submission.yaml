@@ -24,7 +24,7 @@ serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   COMPACT_AT_TOKENS: "150000"
   MAX_OUTPUT_TOKENS: "32000"
-  MAX_STEPS: "80"
+  MAX_STEPS: "160"
   MAX_VERIFY_ROUNDS: "2"
   MAX_TASK_BUDGET_USD: "15.0"
   TOOL_RESULT_CHARS: "24000"

@@ -392,14 +392,19 @@ def check_one(path):
 
 items = [check_one(p) for p in paths]
 discovered = []
+checked_set = set(paths)
 for sub in ('output', 'submission', 'outputs'):
     d = os.path.join(workdir, sub)
     if os.path.isdir(d):
         for r, _, fns in os.walk(d):
             for fn in sorted(fns):
                 full = os.path.join(r, fn)
-                if full not in paths:
+                if full not in checked_set:
                     discovered.append(full)
+                    res = check_one(full)
+                    if not res['valid_format'] or not paths:
+                        items.append(res)
+                    checked_set.add(full)
 
 print(json.dumps({'items': items, 'discovered_outputs': discovered[:30]}))
 """.strip()
@@ -411,8 +416,7 @@ async def verify_deliverables(
     timeout_sec: int = 30,
 ) -> DeliverableReport:
   """Runs deterministic format & completeness verification inside the container."""
-  if not expected_paths:
-    return DeliverableReport(expected=[], items=[], checked=True)
+  # Always scan output/submission directories even when no literal filename was parsed.
 
   cmd = (
       f"python3 -c {shlex.quote(_VERIFY_SCRIPT)}"

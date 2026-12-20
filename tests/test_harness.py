@@ -733,3 +733,48 @@ async def test_verify_deliverables_rejects_python_stub_not_implemented(tmp_path)
   assert by_path[str(stub_py)].valid_format is False
   assert "NotImplementedError" in by_path[str(stub_py)].error
   assert by_path[str(good_py)].valid_format is True
+
+
+def test_mcp_server_extracts_name_and_url_from_spec():
+  class DummySession:
+    instruction = "test"
+    workdir = "/app"
+    mcp_servers = []
+  srv = harness.MCPServer(DummySession(), {"name": "wiki", "url": "http://127.0.0.1:9000/mcp"})
+  assert srv.name == "wiki"
+  assert srv.url == "http://127.0.0.1:9000/mcp"
+
+
+@pytest.mark.asyncio
+async def test_read_file_blocks_raw_binary_and_routes_office_files():
+  class DummySession:
+    instruction = "test"
+    workdir = "/app"
+    mcp_servers = []
+    async def read_file(self, path: str):
+      return b"\x00\x01\x02\x03binarydata"
+  cfg = harness.HarnessConfig(model_api="openai/gpt-4.1-mini", model_name="gpt-4.1-mini")
+  agent = harness.EngineeringHarness(DummySession(), config=cfg, client=object())
+  out = await agent.read_file("blob.bin")
+  assert "Binary file" in out
+  assert "\x00" not in out
+
+
+@pytest.mark.asyncio
+async def test_verify_deliverables_rejects_corrupt_discovered_docx(tmp_path):
+  out_dir = tmp_path / "output"
+  out_dir.mkdir()
+  bad_docx = out_dir / "memo.docx"
+  bad_docx.write_text("<w:document>raw xml not a zip</w:document>", encoding="utf-8")
+
+  class LocalExecSession:
+    workdir = str(tmp_path)
+    async def exec(self, command: str, timeout_sec: int = 30):
+      import subprocess
+      r = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=timeout_sec)
+      return {"exit_code": r.returncode, "output": r.stdout + r.stderr}
+
+  report = await verify_deliverables(LocalExecSession(), [])
+  assert not report.all_passed
+  assert len(report.invalid) == 1
+  assert "memo.docx" in report.invalid[0].path
