@@ -1,0 +1,11 @@
+Submittal #31-SH-B
+Title: Temporary Shoring — Block B Perimeter (Delegated Design)
+Disposition: Conditionally Released
+Revision: 2
+Reviewed by: Adrian Vance (AV)
+Date: 07/20/2026
+Comments:
+Revision 2 supplement received and reviewed. Design verified against logged groundwater and subsurface conditions.
+Excavation for Block B plant-room may proceed subject to relief well installation, monitoring piezometers, and a 72-hour
+hold confirming piezometric head below trigger level as outlined. Excavation start planned for 08/10/2026 is contingent
+on compliance with these conditions.

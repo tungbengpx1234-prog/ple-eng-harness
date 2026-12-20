@@ -1,0 +1,38 @@
+Preliminary Detention Calculation — Inputs;;;
+Sundial Engineering & Survey  |  Project 2201-03  |  Desert Sage Ranch Phase 3;;;
+;;;
+Project Identification;;;
+Project;Desert Sage Ranch Phase 3;;
+Job Number;2201-03;;
+Location;Portion of Section 27, T. 22 S., R. 60 E., M.D.M., Enterprise, Clark County, Nevada;;
+Assessor Parcel No.;177-27-201-001;;
+Phase 3 Gross Area;40.0 acres;;
+Number of Lots;60 (half-acre single-family);;
+Prepared by;MRO (Sundial Engineering & Survey);;
+Firm Address;4720 South Rainbow Boulevard, Suite 210, Las Vegas, NV 89103;;
+Nevada Certificate of Authority;NV COA #C-3874;;
+Worksheet Date;09/25/2026;;
+Status;PRELIMINARY — internal working file;;
+;;;
+Hydrologic Criteria Source;;;
+Criteria Manual;Clark County Regional Flood Control District Hydrologic Criteria and Drainage Design Manual (current);;
+Loss-rate Method;Green-Ampt with directly-connected impervious modeling, per current criteria;;
+Routing Method;Storage-indication (single onsite detention basin);;
+Rainfall Atlas;CCRFCD current published atlas values, Enterprise sub-basin;;
+;;;
+Design Storms;;;
+Storm;Duration;Depth (in);Application
+100-year;6-hour;2.42;Peak discharge estimation and storm drain sizing
+100-year;24-hour;3.18;Detention basin storage volume (governing)
+;;;
+Cover Assumptions;;;
+Phase 3 total tributary area;40.0 acres;;
+Impervious cover assumption (project-wide);65%;;
+Pervious surface treatment;Desert planting, drip-irrigated;;
+Basis for impervious assumption;Roof + driveway + street + walk + pad coverage on half-acre single-family cover mix, computed from Phase 3 grading and drainage sheets C-4 through C-7 under current criteria manual §5.3;;
+;;;
+Basis Notes;;;
+• Runoff coefficients on the Sub-basin Peak Flows tab are computed against the 65% impervious assumption applied uniformly across the Phase 3 tributary, per current criteria manual Table 5-3 for single-family residential half-acre lots.;;;
+• Design storm depths above are the CCRFCD current published 100-year values at the project centroid.;;;
+"• Peak flows on the Sub-basin Peak Flows tab are fully developed 100-year, 6-hour values by sub-basin; the composite inflow hydrograph to the detention basin is developed on the Detention Sizing tab.";;;
+• Preliminary worksheet — for engineer review prior to circulating to Principal.;;;
