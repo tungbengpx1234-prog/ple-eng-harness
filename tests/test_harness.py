@@ -929,3 +929,27 @@ async def test_verify_deliverables_rejects_stub_pdf_and_header_only_csv(tmp_path
   assert by_path[str(hdr_csv)].valid_format is False
   assert "fewer than 2" in by_path[str(hdr_csv)].error.lower()
   assert by_path[str(good_csv)].valid_format is True
+
+
+@pytest.mark.asyncio
+async def test_verify_deliverables_rejects_corrupt_pdf(tmp_path):
+  out_dir = tmp_path / "output"
+  out_dir.mkdir()
+  bad_pdf = out_dir / "bad.pdf"
+  bad_pdf.write_bytes(b"%PDF-1.4\n" + b"GARBAGE_STREAM_DATA " * 50 + b"\n%%EOF\n")
+
+  session = LocalFakeSession(tmp_path, "verify pdf")
+  report = await verify_deliverables(session, [str(bad_pdf)])
+  assert report.checked is True
+  try:
+    import fitz  # noqa: F401
+    has_pdf_lib = True
+  except ImportError:
+    try:
+      import pypdf  # noqa: F401
+      has_pdf_lib = True
+    except ImportError:
+      has_pdf_lib = False
+  if has_pdf_lib:
+    assert report.ok is False
+    assert any("corrupt PDF" in it.error or "0 pages" in it.error for it in report.items)

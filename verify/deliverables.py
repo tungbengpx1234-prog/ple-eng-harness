@@ -451,7 +451,30 @@ def check_pdf_bytes(raw, label='document.pdf'):
         return f'{label}: missing %PDF- header', ''
     if len(raw) < 700 or b'%%EOF' not in raw[-1024:]:
         return f'{label}: stub or truncated PDF ({len(raw)} B)', ''
-    return '', f'valid .pdf ({len(raw)} B)'
+    try:
+        import fitz
+        doc = fitz.open(stream=raw, filetype='pdf')
+        pages = doc.page_count
+        if pages < 1:
+            doc.close()
+            return f'{label}: PDF has 0 pages', ''
+        _ = doc[0].get_text('text')
+        doc.close()
+        return '', f'valid .pdf ({len(raw)} B, {pages} pages)'
+    except ImportError:
+        try:
+            from pypdf import PdfReader
+            reader = PdfReader(io.BytesIO(raw))
+            pages = len(reader.pages)
+            if pages < 1:
+                return f'{label}: PDF has 0 pages', ''
+            return '', f'valid .pdf ({len(raw)} B, {pages} pages)'
+        except ImportError:
+            return '', f'valid .pdf ({len(raw)} B)'
+        except Exception as exc:
+            return f'{label}: corrupt PDF structure ({exc})', ''
+    except Exception as exc:
+        return f'{label}: corrupt PDF structure ({exc})', ''
 
 def check_ifc_path(path):
     with open(path, 'r', encoding='utf-8', errors='replace') as fh:
@@ -470,6 +493,33 @@ def check_ifc_path(path):
             for c in coords:
                 if not isinstance(c, (int, float)) or not math.isfinite(c) or abs(c) > 1e9:
                     return f'IFC contains invalid/extreme coordinate {c!r}', ''
+        bad_reps = []
+        rep_elems = []
+        for el in elems[:200]:
+            rep = getattr(el, 'Representation', None)
+            if rep is not None:
+                if not rep.is_a('IfcProductRepresentation'):
+                    bad_reps.append(f'{el.is_a()}#{el.id()} has {rep.is_a()} instead of IfcProductRepresentation')
+                else:
+                    rep_elems.append(el)
+        if bad_reps:
+            return f'IFC invalid Representation type: {"; ".join(bad_reps[:3])}', ''
+        if rep_elems:
+            try:
+                import ifcopenshell.geom
+                settings = ifcopenshell.geom.settings()
+                ok_shapes = 0
+                geom_errs = []
+                for el in rep_elems[:5]:
+                    try:
+                        _ = ifcopenshell.geom.create_shape(settings, el)
+                        ok_shapes += 1
+                    except Exception as gexc:
+                        geom_errs.append(f'{el.is_a()}#{el.id()}: {gexc}')
+                if ok_shapes == 0 and geom_errs:
+                    return f'IFC geometry failed to tessellate: {geom_errs[0]}', ''
+            except ImportError:
+                pass
         return '', f'valid {model.schema} IFC ({len(list(model))} entities, {len(elems)} IfcElement)'
     except ImportError:
         return '', 'valid IFC STEP header'
