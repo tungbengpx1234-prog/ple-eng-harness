@@ -637,3 +637,99 @@ async def test_websocket_protocol_integration_with_taskbridge(tmp_path):
   assert "usage" in types_seen
   assert types_seen[-1] == "done"
   assert "margin 1.75" in seen_frames[-1]["final_message"]
+
+
+# ---------------------------------------------------------------------------
+# 6. PLE-specific upgrades: solver survey, zip/xlsx/stub integrity, extraction
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_survey_detailed_probes_solvers_and_groups_mcp(tmp_path):
+  (tmp_path / "task.md").write_text("# Task\n", encoding="utf-8")
+  (tmp_path / "sheet.pdf").write_bytes(b"%PDF-1.4\n")
+  session = LocalFakeSession(tmp_path, "Inspect workspace.")
+  from tools.survey import run_workspace_survey_detailed
+
+  res = await run_workspace_survey_detailed(
+      session,
+      mcp_names=["mail", "nextcloud_mcp", "openproject_mcp", "excel_v2", "code_execution"],
+  )
+  assert str(tmp_path / "task.md") in res.initial_files
+  assert "Communication & Schedule: mail" in res.manifest
+  assert "Project & Knowledge: nextcloud_mcp, openproject_mcp" in res.manifest
+  assert "Enterprise workflow tip" in res.manifest
+
+
+def test_extract_deliverables_filters_initial_files_and_dedupes_nested_zip():
+  instruction = (
+      "Read `task.md` and `sheet_index.csv` and `existing_spec.pdf`.\n"
+      "Run `python3 oracle_client.py submission/model.ifc` to test.\n"
+      "Save the final bundle to `pkg_blind/output/submission.zip` "
+      "(also referred to as `output/submission.zip`).\n"
+  )
+  extracted = extract_deliverable_paths(
+      instruction,
+      workdir="/filesystem",
+      initial_files={"/filesystem/existing_spec.pdf", "/filesystem/task.md"},
+  )
+  assert extracted == ["/filesystem/pkg_blind/output/submission.zip"]
+
+
+@pytest.mark.asyncio
+async def test_verify_deliverables_deep_zip_and_excel_formula_errors(tmp_path):
+  import zipfile
+
+  session = LocalFakeSession(tmp_path, "Check zip and xlsx")
+
+  good_zip = tmp_path / "good.zip"
+  with zipfile.ZipFile(good_zip, "w") as zf:
+    zf.writestr("results.json", '{"fos": 1.85, "status": "pass"}')
+    zf.writestr("summary.md", "# Final Engineering Summary\nAll checks pass.\n")
+
+  tbd_zip = tmp_path / "tbd.zip"
+  with zipfile.ZipFile(tbd_zip, "w") as zf:
+    zf.writestr("summary.md", "# Draft\nSafety factor: TBD\n")
+
+  empty_member_zip = tmp_path / "empty_member.zip"
+  with zipfile.ZipFile(empty_member_zip, "w") as zf:
+    zf.writestr("empty.csv", "")
+
+  bad_xlsx = tmp_path / "bad.xlsx"
+  with zipfile.ZipFile(bad_xlsx, "w") as zf:
+    zf.writestr("xl/workbook.xml", "<workbook/>")
+    zf.writestr("xl/worksheets/sheet1.xml", "<worksheet><c><v>#DIV/0!</v></c></worksheet>")
+
+  good_xlsx = tmp_path / "good.xlsx"
+  with zipfile.ZipFile(good_xlsx, "w") as zf:
+    zf.writestr("xl/workbook.xml", "<workbook/>")
+    zf.writestr("xl/worksheets/sheet1.xml", "<worksheet><c><v>42.5</v></c></worksheet>")
+
+  rep = await verify_deliverables(
+      session,
+      [str(good_zip), str(tbd_zip), str(empty_member_zip), str(bad_xlsx), str(good_xlsx)],
+  )
+  by_path = {i.path: i for i in rep.items}
+  assert by_path[str(good_zip)].valid_format is True
+  assert by_path[str(tbd_zip)].valid_format is False
+  assert "placeholder" in by_path[str(tbd_zip)].error.lower()
+  assert by_path[str(empty_member_zip)].valid_format is False
+  assert "0-byte" in by_path[str(empty_member_zip)].error.lower()
+  assert by_path[str(bad_xlsx)].valid_format is False
+  assert "#DIV/0!" in by_path[str(bad_xlsx)].error
+  assert by_path[str(good_xlsx)].valid_format is True
+
+
+@pytest.mark.asyncio
+async def test_verify_deliverables_rejects_python_stub_not_implemented(tmp_path):
+  session = LocalFakeSession(tmp_path, "Check python stub")
+  stub_py = tmp_path / "solution.py"
+  stub_py.write_text("def solve():\n    raise NotImplementedError()\n", encoding="utf-8")
+  good_py = tmp_path / "good_solution.py"
+  good_py.write_text("def solve():\n    return 42\n", encoding="utf-8")
+
+  rep = await verify_deliverables(session, [str(stub_py), str(good_py)])
+  by_path = {i.path: i for i in rep.items}
+  assert by_path[str(stub_py)].valid_format is False
+  assert "NotImplementedError" in by_path[str(stub_py)].error
+  assert by_path[str(good_py)].valid_format is True

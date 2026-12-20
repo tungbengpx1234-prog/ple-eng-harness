@@ -52,7 +52,7 @@ from prompts import (
 )
 import taskbridge
 from telemetry import FailureCategory, TaskTelemetry
-from tools import BudgetGuard, LoopBreaker, clip_output, run_workspace_survey
+from tools import BudgetGuard, LoopBreaker, clip_output, run_workspace_survey_detailed
 from verify import (
     DeliverableReport,
     extract_deliverable_paths,
@@ -570,16 +570,21 @@ class EngineeringHarness:
     self.finish_margin = self.budget.effective_finish_margin(left)
 
     # Phase 1: Deterministic Workspace Survey
+    initial_files: set[str] = set()
     if self.config.enable_survey:
       t0 = time.time()
-      self.workspace_manifest = await run_workspace_survey(
+      survey_res = await run_workspace_survey_detailed(
           self.session, mcp_names=list(self.mcp.keys())
       )
+      self.workspace_manifest = survey_res.manifest
+      initial_files = survey_res.initial_files
       self.telemetry.record_phase("survey", time.time() - t0)
 
     # Phase 2: Deliverable Contract Extraction
     self.expected_deliverables = extract_deliverable_paths(
-        self.session.instruction, workdir=self.session.workdir
+        self.session.instruction,
+        workdir=self.session.workdir,
+        initial_files=initial_files,
     )
     self.telemetry.deliverables_expected = list(self.expected_deliverables)
     if self.expected_deliverables:

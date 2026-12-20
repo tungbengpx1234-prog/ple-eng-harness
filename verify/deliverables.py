@@ -15,9 +15,10 @@
 """Structured deliverable contract extraction and container-side verification.
 
 Parses expected deliverable file paths from the task instruction using generic
-patterns (zero task-specific hardcoding) and runs a deterministic validator
-inside the task container to confirm every file exists, is non-empty, and opens
-cleanly in its declared format before the agent terminates.
+patterns (zero task-specific hardcoding), filters pre-existing input files, and
+runs a deterministic validator inside the task container to confirm every file
+exists, is non-empty, opens cleanly in its declared format, has valid inner zip
+members, and contains no Excel formula errors or unresolved placeholders.
 """
 
 from __future__ import annotations
@@ -55,24 +56,51 @@ _PATH_TOKEN_RE = re.compile(
 
 _INPUT_ONLY_HINTS = re.compile(
     r"\b(?:input|template|reference|provided|existing|attached|read\s+from"
-    r"|located\s+in\s+inputs?)\b",
+    r"|located\s+in\s+inputs?|index\s+file|see\s+also)\b",
     re.I,
 )
+
+# Filenames that are almost always task instructions/manifests unless inside
+# an explicit output/ or submission/ directory.
+_NON_DELIVERABLE_BASENAMES = frozenset({
+    "task.md",
+    "readme.md",
+    "instructions.md",
+    "instruction.md",
+    "sheet_index.csv",
+    "manifest.json",
+    "requirements.txt",
+})
+
+
+def _is_explicit_output_path(path: str) -> bool:
+  low = path.lower()
+  return (
+      "/output/" in low
+      or low.startswith("output/")
+      or "/submission/" in low
+      or low.startswith("submission/")
+      or "/outputs/" in low
+      or low.startswith("outputs/")
+  )
 
 
 def extract_deliverable_paths(
     instruction: str,
     workdir: str = "/app",
+    initial_files: set[str] | None = None,
 ) -> list[str]:
   """Extracts likely required deliverable paths from a task instruction.
 
   Only extracts paths that appear in output/deliverable context (or under an
-  explicit output/ or submission/ directory) so input reference files are not
-  confused with deliverables.
+  explicit output/ or submission/ directory), excludes pre-existing non-output
+  input files, and deduplicates generic output/<name> aliases when a more
+  specific <pkg>/output/<name> path is declared in the same instruction.
   """
   if not instruction:
     return []
 
+  norm_initial = {posixpath.normpath(p) for p in (initial_files or set())}
   found: list[str] = []
   seen: set[str] = set()
 
@@ -85,15 +113,12 @@ def extract_deliverable_paths(
       raw = next((g for g in match.groups() if g), "").strip()
       if not raw or "://" in raw or raw.startswith("http"):
         continue
-      if any(ch in raw for ch in ("*", "?", "<", ">", "{", "}")):
+      if any(ch in raw for ch in ("*", "?", "<", ">", "{", "}")) or " " in raw:
         continue
-      lower = raw.lower()
-      is_explicit_out_dir = (
-          "/output/" in lower
-          or lower.startswith("output/")
-          or "/submission/" in lower
-          or lower.startswith("submission/")
-      )
+      is_explicit_out_dir = _is_explicit_output_path(raw)
+      base_lower = posixpath.basename(raw).lower()
+      if not is_explicit_out_dir and base_lower in _NON_DELIVERABLE_BASENAMES:
+        continue
       if not is_explicit_out_dir and not has_output_ctx:
         continue
       if not is_explicit_out_dir:
@@ -109,9 +134,39 @@ def extract_deliverable_paths(
           if raw.startswith("/")
           else posixpath.normpath(posixpath.join(workdir, raw))
       )
+      if not is_explicit_out_dir and norm in norm_initial:
+        continue
       if norm not in seen:
         seen.add(norm)
         found.append(norm)
+
+  # Deduplicate generic <workdir>/output/<file> or <workdir>/<file> when a
+  # specific <workdir>/<pkg>/output/<file> path is also present.
+  norm_wd = posixpath.normpath(workdir)
+  nested_out_basenames: set[str] = set()
+  for p in found:
+    if p.startswith(norm_wd + "/"):
+      rel = p[len(norm_wd) + 1 :]
+      parts = rel.split("/")
+      if len(parts) >= 3 and parts[-2].lower() in ("output", "submission", "outputs"):
+        nested_out_basenames.add(parts[-1].lower())
+
+  if nested_out_basenames:
+    filtered: list[str] = []
+    for p in found:
+      if p.startswith(norm_wd + "/"):
+        rel = p[len(norm_wd) + 1 :]
+        parts = rel.split("/")
+        if (
+            len(parts) == 2
+            and parts[0].lower() in ("output", "submission", "outputs")
+            and parts[1].lower() in nested_out_basenames
+        ):
+          continue
+        if len(parts) == 1 and parts[0].lower() in nested_out_basenames:
+          continue
+      filtered.append(p)
+    return filtered
 
   return found
 
@@ -188,11 +243,75 @@ class DeliverableReport:
     return "\n".join(lines)
 
 
-_VERIFY_SCRIPT = """
-import csv, json, os, sys, zipfile
+_VERIFY_SCRIPT = r"""
+import csv, io, json, os, re, sys, zipfile
 
 paths = json.loads(sys.argv[1])
 workdir = sys.argv[2]
+
+EXCEL_ERRORS = ('#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#NUM!')
+PLACEHOLDER_RE = re.compile(r'\b(?:TODO|TBD|FIXME|PLACEHOLDER)\b|\[INSERT\b', re.I)
+
+def scan_xlsx_bytes(data):
+    errs = []
+    with zipfile.ZipFile(io.BytesIO(data), 'r') as xzf:
+        bad = xzf.testzip()
+        if bad is not None:
+            return f'corrupt xlsx member: {bad}'
+        names = set(xzf.namelist())
+        if 'xl/workbook.xml' not in names:
+            return 'missing xl/workbook.xml'
+        for n in names:
+            if n.startswith('xl/worksheets/') and n.endswith('.xml'):
+                xml = xzf.read(n).decode('utf-8', errors='replace')
+                for token in EXCEL_ERRORS:
+                    if f'<v>{token}</v>' in xml or f'>{token}<' in xml:
+                        errs.append(f'{n}:{token}')
+                        break
+    if errs:
+        return f'Excel formula errors detected: {", ".join(errs[:5])}'
+    return ''
+
+def check_zip_members(zf):
+    infos = [i for i in zf.infolist() if not i.is_dir()]
+    if not infos:
+        return 'zip archive contains 0 files', ''
+    zero_files = [i.filename for i in infos if i.file_size == 0]
+    if zero_files:
+        return f'empty (0-byte) zip members: {", ".join(zero_files[:5])}', ''
+    warnings = []
+    for info in infos:
+        ext = os.path.splitext(info.filename)[1].lower()
+        raw = zf.read(info.filename)
+        if ext == '.json':
+            try:
+                txt = raw.decode('utf-8')
+                json.loads(txt, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f'non-finite JSON constant {c}')))
+            except Exception as exc:
+                return f'invalid JSON member {info.filename}: {exc}', ''
+        elif ext == '.xlsx':
+            err = scan_xlsx_bytes(raw)
+            if err:
+                return f'{info.filename}: {err}', ''
+        elif ext == '.docx':
+            with zipfile.ZipFile(io.BytesIO(raw), 'r') as dzf:
+                if 'word/document.xml' not in set(dzf.namelist()):
+                    return f'{info.filename}: missing word/document.xml', ''
+        elif ext == '.pdf':
+            if not raw[:8].startswith(b'%PDF-'):
+                return f'{info.filename}: missing %PDF- header', ''
+        elif ext == '.ifc':
+            head = raw[:256].decode('utf-8', errors='replace')
+            if 'ISO-10303-21' not in head:
+                return f'{info.filename}: missing ISO-10303-21 header', ''
+        if ext in ('.json', '.csv', '.md', '.txt') and len(raw) <= 524288:
+            txt = raw.decode('utf-8', errors='replace')
+            m = PLACEHOLDER_RE.search(txt)
+            if m:
+                warnings.append(f'{info.filename} contains placeholder {m.group(0)!r}')
+    if warnings:
+        return '; '.join(warnings[:3]), ''
+    return '', f'valid .zip archive ({len(infos)} non-empty files verified)'
 
 def check_one(path):
     if not os.path.exists(path):
@@ -205,17 +324,30 @@ def check_one(path):
 
     ext = os.path.splitext(path)[1].lower()
     try:
-        if ext in ('.zip', '.docx', '.xlsx'):
+        if ext == '.zip':
             with zipfile.ZipFile(path, 'r') as zf:
                 bad = zf.testzip()
                 if bad is not None:
                     return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': f'corrupt zip member: {bad}'}
+                err, detail = check_zip_members(zf)
+                if err:
+                    return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
+        elif ext == '.xlsx':
+            with open(path, 'rb') as fh:
+                err = scan_xlsx_bytes(fh.read())
+            if err:
+                return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
+            with zipfile.ZipFile(path, 'r') as zf:
+                detail = f'valid .xlsx workbook ({len(zf.namelist())} entries, 0 formula errors)'
+        elif ext == '.docx':
+            with zipfile.ZipFile(path, 'r') as zf:
+                bad = zf.testzip()
+                if bad is not None:
+                    return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': f'corrupt docx member: {bad}'}
                 names = set(zf.namelist())
-                if ext == '.docx' and 'word/document.xml' not in names:
+                if 'word/document.xml' not in names:
                     return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': 'missing word/document.xml'}
-                if ext == '.xlsx' and 'xl/workbook.xml' not in names:
-                    return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': 'missing xl/workbook.xml'}
-                detail = f'valid {ext} archive ({len(names)} entries)'
+                detail = f'valid .docx document ({len(names)} entries)'
         elif ext == '.pdf':
             with open(path, 'rb') as fh:
                 head = fh.read(8)
@@ -224,18 +356,27 @@ def check_one(path):
             detail = 'valid PDF header'
         elif ext == '.ifc':
             with open(path, 'r', encoding='utf-8', errors='replace') as fh:
-                head = fh.read(256)
+                head = fh.read(512)
             if 'ISO-10303-21' not in head:
                 return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': 'missing ISO-10303-21 STEP header'}
             detail = 'valid IFC STEP header'
+            try:
+                import ifcopenshell
+                model = ifcopenshell.open(path)
+                detail = f'valid {model.schema} IFC ({len(list(model))} entities)'
+            except ImportError:
+                pass
         elif ext == '.json':
             with open(path, 'r', encoding='utf-8') as fh:
-                json.load(fh)
-            detail = 'valid JSON'
+                txt = fh.read()
+            json.loads(txt, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f'non-finite JSON constant {c}')))
+            detail = 'valid JSON (finite values)'
         elif ext == '.py':
             with open(path, 'r', encoding='utf-8') as fh:
                 src = fh.read()
             compile(src, path, 'exec')
+            if 'NotImplementedError' in src:
+                return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': 'Python deliverable still contains NotImplementedError stub'}
             detail = f'valid Python syntax ({len(src.splitlines())} lines)'
         elif ext == '.csv':
             with open(path, 'r', encoding='utf-8', errors='replace', newline='') as fh:
