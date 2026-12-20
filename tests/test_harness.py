@@ -1,0 +1,639 @@
+# Copyright 2026 Tung Luu
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit and integration tests for the PLE Physical-Engineering Agent Harness."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import types
+import zipfile
+
+import pytest
+import websockets
+import yaml
+
+HARNESS_ROOT = pathlib.Path(__file__).resolve().parent.parent
+PLE_KIT_ROOT = HARNESS_ROOT.parent / "research" / "repos" / "ple"
+if str(HARNESS_ROOT) not in sys.path:
+  sys.path.insert(0, str(HARNESS_ROOT))
+
+import harness
+import taskbridge
+from telemetry import FailureCategory, TaskTelemetry, estimate_cost_usd
+from tools.guards import BudgetGuard, LoopBreaker, clip_output
+from verify.deliverables import extract_deliverable_paths, verify_deliverables
+from verify.verifier import parse_verifier_verdict
+
+
+# ---------------------------------------------------------------------------
+# Helpers: Fake streaming LLM client & fake taskbridge session
+# ---------------------------------------------------------------------------
+
+
+def _make_chunk(
+    content: str = "",
+    tool_calls: list[dict] | None = None,
+    finish_reason: str | None = None,
+    usage: tuple[int, int, int] | None = None,
+):
+  tc_objs = None
+  if tool_calls:
+    tc_objs = [
+        types.SimpleNamespace(
+            index=i,
+            id=tc["id"],
+            function=types.SimpleNamespace(
+                name=tc["name"], arguments=json.dumps(tc["arguments"])
+            ),
+            model_extra={},
+        )
+        for i, tc in enumerate(tool_calls)
+    ]
+  delta = types.SimpleNamespace(
+      content=content or None, tool_calls=tc_objs, model_extra={}
+  )
+  choice = types.SimpleNamespace(delta=delta, finish_reason=finish_reason)
+  usage_obj = None
+  if usage is not None:
+    p, c, cached = usage
+    usage_obj = types.SimpleNamespace(
+        prompt_tokens=p,
+        completion_tokens=c,
+        prompt_tokens_details=types.SimpleNamespace(cached_tokens=cached),
+    )
+  return types.SimpleNamespace(choices=[choice], usage=usage_obj, error=None)
+
+
+class FakeStream:
+  def __init__(self, chunks):
+    self._chunks = chunks
+
+  def __aiter__(self):
+    async def gen():
+      for ch in self._chunks:
+        yield ch
+
+    return gen()
+
+
+class FakeOpenAIClient:
+  """Scripted async OpenAI client supporting both chat.completions and responses."""
+
+  def __init__(self, scripted_turns: list[dict]):
+    self.turns = list(scripted_turns)
+    self.calls: list[dict] = []
+    self.chat = types.SimpleNamespace(
+        completions=types.SimpleNamespace(create=self._chat_create)
+    )
+    self.responses = types.SimpleNamespace(create=self._responses_create)
+
+  async def _chat_create(self, **kwargs):
+    self.calls.append({"api": "chat", **kwargs, "messages": list(kwargs.get("messages") or [])})
+    turn = self.turns.pop(0)
+    chunks = []
+    if turn.get("tool_calls"):
+      chunks.append(
+          _make_chunk(
+              content=turn.get("content", ""),
+              tool_calls=turn["tool_calls"],
+              finish_reason="tool_calls",
+              usage=turn.get("usage", (1000, 200, 0)),
+          )
+      )
+    else:
+      chunks.append(
+          _make_chunk(
+              content=turn.get("content", ""),
+              finish_reason=turn.get("finish_reason", "stop"),
+              usage=turn.get("usage", (1000, 200, 0)),
+          )
+      )
+    return FakeStream(chunks)
+
+  async def _responses_create(self, **kwargs):
+    self.calls.append({"api": "responses", **kwargs})
+    turn = self.turns.pop(0)
+    p, c, cached = turn.get("usage", (1000, 200, 0))
+    output_items = []
+    for tc in turn.get("tool_calls") or []:
+      output_items.append(
+          types.SimpleNamespace(
+              type="function_call",
+              call_id=tc["id"],
+              name=tc["name"],
+              arguments=json.dumps(tc["arguments"]),
+          )
+      )
+    events = []
+    if turn.get("content"):
+      events.append(
+          types.SimpleNamespace(
+              type="response.output_text.delta", delta=turn["content"]
+          )
+      )
+    events.append(
+        types.SimpleNamespace(
+            type="response.completed",
+            response=types.SimpleNamespace(
+                output=output_items,
+                usage=types.SimpleNamespace(
+                    input_tokens=p,
+                    output_tokens=c,
+                    input_tokens_details=types.SimpleNamespace(
+                        cached_tokens=cached
+                    ),
+                ),
+            ),
+        )
+    )
+    return FakeStream(events)
+
+
+class LocalFakeSession:
+  """In-memory + temp-dir Session mimicking taskbridge.Session for fast tests."""
+
+  def __init__(
+      self,
+      workdir: pathlib.Path,
+      instruction: str,
+      time_left_sec: float | None = 3600.0,
+      mcp_servers: list[dict] | None = None,
+  ):
+    self.workdir = str(workdir)
+    self.instruction = instruction
+    self._time_left = time_left_sec
+    self.mcp_servers = mcp_servers or []
+    self.final_message = ""
+    self.logs: list[str] = []
+    self.usage_events: list[tuple[str, int, int, int]] = []
+
+  def time_left(self) -> float | None:
+    return self._time_left
+
+  async def log(self, message: str) -> None:
+    self.logs.append(message)
+
+  async def usage(
+      self, model: str, prompt: int, completion: int, cached: int = 0
+  ) -> None:
+    self.usage_events.append((model, prompt, completion, cached))
+
+  async def exec(self, command: str, timeout_sec: int = 120):
+    proc = subprocess.run(
+        ["bash", "-lc", command],
+        cwd=self.workdir,
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+        check=False,
+    )
+    return types.SimpleNamespace(
+        exit_code=proc.returncode, stdout=proc.stdout, stderr=proc.stderr
+    )
+
+  async def read_file(self, path: str) -> str:
+    p = pathlib.Path(path)
+    if not p.exists():
+      raise taskbridge.TaskError(f"File not found: {path}")
+    return p.read_text(encoding="utf-8")
+
+  async def write_file(self, path: str, content: str) -> None:
+    p = pathlib.Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 1. Submission spec & multi-model config tests
+# ---------------------------------------------------------------------------
+
+
+def test_submission_yaml_valid_with_kit_spec():
+  """submission.yaml must pass official kit.spec.parse with zero problems."""
+  if str(PLE_KIT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PLE_KIT_ROOT))
+  from kit import spec as kit_spec  # pylint: disable=import-outside-toplevel
+
+  raw = (HARNESS_ROOT / "submission.yaml").read_text(encoding="utf-8")
+  sub = kit_spec.parse(raw)
+  assert sub.name == "ple-eng-harness"
+  assert sub.model.api == "google-cloud/gemini-4-neon"
+  assert "serve.py" in sub.serve
+
+  # Verify clean switching to Stage 2 hydrogen & local OpenAI without code hacks
+  data = yaml.safe_load(raw)
+  for api in (
+      "google-cloud/gemini-4-hydrogen",
+      "openai/gpt-4.1-mini",
+      "openai/gpt-6-astra",
+  ):
+    patched = {**data, "model_api": api}
+    problems = kit_spec.validate(patched)
+    assert problems == [], f"Unexpected spec errors for {api}: {problems}"
+
+
+def test_config_supports_gemini_and_openai_models(monkeypatch):
+  monkeypatch.setenv("MODEL_API", "google-cloud/gemini-4-neon")
+  monkeypatch.setenv("MODEL_NAME", "gemini-4-neon")
+  monkeypatch.delenv("REASONING_EFFORT", raising=False)
+  cfg_neon = harness.HarnessConfig.from_env()
+  assert cfg_neon.reasoning_effort == "high"
+  assert not cfg_neon.use_responses_default
+  assert not cfg_neon.cache_mark
+
+  monkeypatch.setenv("MODEL_API", "openai/gpt-6-astra")
+  monkeypatch.setenv("MODEL_NAME", "gpt-6-astra")
+  cfg_gpt6 = harness.HarnessConfig.from_env()
+  assert cfg_gpt6.reasoning_effort == "max"
+  assert cfg_gpt6.use_responses_default
+
+
+# ---------------------------------------------------------------------------
+# 2. Telemetry & locked Stage 2 pricing tests
+# ---------------------------------------------------------------------------
+
+
+def test_telemetry_pricing_and_jsonl(tmp_path):
+  # Gemini 4 Neon: $3/1M input, $15/1M output, $0.15/1M cached
+  cost = estimate_cost_usd(
+      "google-cloud/gemini-4-neon",
+      prompt_tokens=1_000_000,
+      completion_tokens=100_000,
+      cached_tokens=500_000,
+  )
+  # 500k * 3 + 500k * 0.15 + 100k * 15 = 1.5 + 0.075 + 1.5 = 3.075
+  assert abs(cost - 3.075) < 1e-6
+
+  # Gemini 4 Hydrogen: $1.50/1M input, $7.50/1M output, $0.075/1M cached
+  cost_h = estimate_cost_usd(
+      "gemini-4-hydrogen", prompt_tokens=1_000_000, completion_tokens=0, cached_tokens=0
+  )
+  assert abs(cost_h - 1.50) < 1e-6
+
+  log_file = tmp_path / "runs.jsonl"
+  tel = TaskTelemetry.start("Solve beam deflection", model_name="gemini-4-neon")
+  tel.record_llm_usage(10_000, 2_000, cached_tokens=4_000)
+  tel.record_tool_call("bash")
+  tel.finalize("verified_pass")
+  saved = tel.persist(str(log_file))
+  assert saved == str(log_file)
+  record = json.loads(log_file.read_text(encoding="utf-8").strip())
+  assert record["failure_categories"] == [FailureCategory.CLEAN_PASS]
+  assert record["tool_calls"]["bash"] == 1
+  assert record["estimated_cost_usd"] > 0
+
+
+# ---------------------------------------------------------------------------
+# 3. Hard-constraint guards tests (clip, LoopBreaker, BudgetGuard)
+# ---------------------------------------------------------------------------
+
+
+def test_clip_output_preserves_head_and_tail():
+  text = "HEADER_" + ("x" * 5000) + "_TAIL_TRACEBACK"
+  clipped = clip_output(text, limit=400)
+  assert clipped.startswith("HEADER_")
+  assert clipped.endswith("_TAIL_TRACEBACK")
+  assert "chars omitted" in clipped
+
+
+def test_loop_breaker_identical_and_oscillating():
+  lb = LoopBreaker(max_identical=3, max_cycle_repeats=2, max_breaks=2)
+  assert lb.record_call("bash", {"command": "ls"}) is None
+  assert lb.record_call("bash", {"command": "ls"}) is None
+  msg = lb.record_call("bash", {"command": "ls"})
+  assert msg is not None and "[LOOP_BREAKER]" in msg
+  assert not lb.should_abort
+
+  # Oscillating 2-step cycle A, B, A, B
+  lb2 = LoopBreaker(max_identical=3, max_cycle_repeats=2, max_breaks=1)
+  assert lb2.record_call("read_file", {"path": "a.txt"}) is None
+  assert lb2.record_call("read_file", {"path": "b.txt"}) is None
+  assert lb2.record_call("read_file", {"path": "a.txt"}) is None
+  msg2 = lb2.record_call("read_file", {"path": "b.txt"})
+  assert msg2 is not None and "2-step" in msg2
+  assert lb2.should_abort
+
+
+def test_budget_guard_warnings_and_hard_stops():
+  bg = BudgetGuard(max_steps=10, max_budget_usd=5.0, finish_margin_sec=600)
+  # Soft budget warning at 80%
+  d1 = bg.check(step_count=3, cost_usd=4.1, time_left_sec=3600, finish_margin_sec=600)
+  assert not d1.should_stop
+  assert "[BUDGET_WARNING]" in d1.warning
+
+  # Hard budget stop at 100%
+  d2 = bg.check(step_count=4, cost_usd=5.0, time_left_sec=3600, finish_margin_sec=600)
+  assert d2.should_stop and d2.failure_category == "budget_cap"
+
+  # Time reserve stop
+  d3 = bg.check(step_count=1, cost_usd=0.1, time_left_sec=500, finish_margin_sec=600)
+  assert d3.should_stop and d3.failure_category == "timeout"
+
+  # Verifier gated off when near budget ceiling
+  assert not bg.can_run_verifier(cost_usd=4.7, time_left_sec=3600, finish_margin_sec=600)
+  assert bg.can_run_verifier(cost_usd=1.0, time_left_sec=3600, finish_margin_sec=600)
+
+
+# ---------------------------------------------------------------------------
+# 4. Deliverable extraction & container-side verification tests
+# ---------------------------------------------------------------------------
+
+
+def test_extract_deliverable_paths_filters_inputs_and_urls():
+  instruction = """
+  Read the reference template in input/template.docx and specs at https://example.com/spec.pdf.
+  Produce the final calculation script at `output/solution.py` and save the engineering memo
+  to `output/Final_Report.docx` as well as `/app/submission/summary.json`.
+  """
+  paths = extract_deliverable_paths(instruction, workdir="/app")
+  assert "/app/output/solution.py" in paths
+  assert "/app/output/Final_Report.docx" in paths
+  assert "/app/submission/summary.json" in paths
+  assert not any("example.com" in p for p in paths)
+  assert not any("template.docx" in p for p in paths)
+
+
+@pytest.mark.asyncio
+async def test_verify_deliverables_checks_formats(tmp_path):
+  out = tmp_path / "output"
+  out.mkdir()
+  # Valid Python & JSON & DOCX
+  py_file = out / "solution.py"
+  py_file.write_text("x = 42\nprint(x)\n", encoding="utf-8")
+
+  json_file = out / "metrics.json"
+  json_file.write_text('{"fos": 2.1}', encoding="utf-8")
+
+  docx_file = out / "report.docx"
+  with zipfile.ZipFile(docx_file, "w") as zf:
+    zf.writestr("word/document.xml", "<w:document/>")
+
+  # Corrupt JSON and missing PDF
+  bad_json = out / "bad.json"
+  bad_json.write_text("{broken json", encoding="utf-8")
+  missing_pdf = out / "missing.pdf"
+
+  session = LocalFakeSession(tmp_path, "test")
+  report = await verify_deliverables(
+      session,
+      [str(py_file), str(json_file), str(docx_file), str(bad_json), str(missing_pdf)],
+  )
+  assert not report.all_passed
+  assert str(missing_pdf) in report.missing
+  assert [i.path for i in report.invalid] == [str(bad_json)]
+  assert set(report.verified) == {str(py_file), str(json_file), str(docx_file)}
+
+
+def test_parse_verifier_verdict():
+  v_pass = parse_verifier_verdict("PASS")
+  assert v_pass.passed and not v_pass.issues
+
+  v_fail = parse_verifier_verdict(
+      "1. [HARD_CONSTRAINT] Factor of safety is 1.2 < 1.5 minimum in output/solution.py.\n"
+      "2. [NUMERICAL] Unit mismatch: mm used instead of m."
+  )
+  assert not v_fail.passed
+  assert v_fail.has_hard_constraint_issue
+  assert len(v_fail.issues) == 2
+
+
+# ---------------------------------------------------------------------------
+# 5. End-to-end Harness integration tests (Deliverable Gate + Verifier Fix Loop)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_harness_deliverable_nudge_and_verifier_reverify_loop(tmp_path):
+  """Tests: Survey -> early finish nudged -> file created -> verifier catches bug -> fix -> re-verify PASS."""
+  (tmp_path / "inputs.txt").write_text("Load = 100 kN\nMin FoS = 1.5\n", encoding="utf-8")
+  instruction = (
+      "Compute structural design and save the final Python script to `output/solution.py`."
+  )
+  session = LocalFakeSession(tmp_path, instruction)
+
+  scripted = [
+      # Turn 1 (Worker): tries to stop early WITHOUT writing output/solution.py
+      {"content": "I am done!"},
+      # Turn 2 (Worker, after Deliverable Nudge): writes output/solution.py with FoS=1.1 (bug!)
+      {
+          "tool_calls": [
+              {
+                  "id": "call_1",
+                  "name": "write_file",
+                  "arguments": {
+                      "path": "output/solution.py",
+                      "content": "FOS = 1.1\nprint(FOS)\n",
+                  },
+              }
+          ]
+      },
+      # Turn 3 (Worker): finishes after writing file
+      {"content": "Wrote output/solution.py with FOS = 1.1."},
+      # Turn 4 (Verifier Round 1): reads output/solution.py
+      {
+          "tool_calls": [
+              {
+                  "id": "v_call_1",
+                  "name": "read_file",
+                  "arguments": {"path": "output/solution.py"},
+              }
+          ]
+      },
+      # Turn 5 (Verifier Round 1): flags hard constraint violation!
+      {
+          "content": "1. [HARD_CONSTRAINT] output/solution.py has FOS = 1.1 which violates Min FoS = 1.5."
+      },
+      # Turn 6 (Worker): fixes FOS to 1.8
+      {
+          "tool_calls": [
+              {
+                  "id": "call_2",
+                  "name": "write_file",
+                  "arguments": {
+                      "path": "output/solution.py",
+                      "content": "FOS = 1.8\nprint(FOS)\n",
+                  },
+              }
+          ]
+      },
+      # Turn 7 (Worker): updated summary
+      {"content": "Fixed output/solution.py to FOS = 1.8 (>= 1.5)."},
+      # Turn 8 (Verifier Round 2): re-verifies and passes!
+      {"content": "PASS"},
+  ]
+
+  log_path = tmp_path / "telemetry.jsonl"
+  cfg = harness.HarnessConfig(
+      model_api="google-cloud/gemini-4-neon",
+      model_name="gemini-4-neon",
+      max_verify_rounds=2,
+      telemetry_log_path=str(log_path),
+  )
+  client = FakeOpenAIClient(scripted)
+  agent = harness.EngineeringHarness(session, config=cfg, client=client)
+  final = await agent.run()
+
+  assert "FOS = 1.8" in final
+  assert (tmp_path / "output" / "solution.py").read_text(encoding="utf-8").startswith("FOS = 1.8")
+  assert agent.telemetry.verify_rounds == 2
+  assert agent.telemetry.verify_passed is True
+  assert len(session.usage_events) == 8
+  assert log_path.exists()
+  # Ensure verifier round 1 had a fresh context (only 2 initial messages, not worker history)
+  assert len(client.calls[3]["messages"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_harness_loop_breaker_aborts_cleanly(tmp_path):
+  session = LocalFakeSession(tmp_path, "Run a check.")
+  same_call = {
+      "tool_calls": [
+          {"id": "c1", "name": "bash", "arguments": {"command": "echo stuck"}}
+      ]
+  }
+  scripted = [
+      same_call,
+      same_call,
+      same_call,
+      {"content": "Wrapped up after loop break."},
+  ]
+  cfg = harness.HarnessConfig(
+      model_name="gemini-4-hydrogen",
+      enable_survey=False,
+      enable_deliverable_check=False,
+      enable_verifier=False,
+  )
+  agent = harness.EngineeringHarness(session, config=cfg, client=FakeOpenAIClient(scripted))
+  agent.loop_breaker = LoopBreaker(max_identical=3, max_breaks=1)
+  final = await agent.run()
+
+  assert "Wrapped up" in final
+  assert FailureCategory.LOOP_BROKEN in agent.telemetry.failure_categories
+
+
+@pytest.mark.asyncio
+async def test_websocket_protocol_integration_with_taskbridge(tmp_path):
+  """Full WebSocket wire-protocol test using real taskbridge server <-> mock evaluator client."""
+  out_file = tmp_path / "output" / "result.json"
+
+  scripted = [
+      {
+          "tool_calls": [
+              {
+                  "id": "ws_1",
+                  "name": "write_file",
+                  "arguments": {
+                      "path": "output/result.json",
+                      "content": '{"status": "ok", "margin": 1.75}',
+                  },
+              }
+          ]
+      },
+      {"content": "Delivered output/result.json with margin 1.75."},
+      {"content": "PASS"},
+  ]
+  client = FakeOpenAIClient(scripted)
+
+  async def ws_solve(session: taskbridge.Session) -> str:
+    cfg = harness.HarnessConfig(
+        model_api="google-cloud/gemini-4-neon",
+        model_name="gemini-4-neon",
+        enable_survey=True,
+        enable_deliverable_check=True,
+        enable_verifier=True,
+    )
+    return await harness.EngineeringHarness(session, config=cfg, client=client).run()
+
+  server = await websockets.serve(
+      lambda ws: taskbridge._session(ws, ws_solve), "127.0.0.1", 0
+  )
+  port = server.sockets[0].getsockname()[1]
+  seen_frames: list[dict] = []
+
+  try:
+    async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
+      await ws.send(
+          json.dumps({
+              "type": "task",
+              "instruction": "Write the engineering result to `output/result.json`.",
+              "workdir": str(tmp_path),
+              "limits": {"timeout_sec": 3600},
+              "mcp_servers": [],
+          })
+      )
+
+      while True:
+        frame = json.loads(await ws.recv())
+        seen_frames.append(frame)
+        ftype = frame["type"]
+        if ftype == "done":
+          break
+        if ftype in ("log", "usage"):
+          continue
+        req_id = frame["id"]
+        if ftype == "exec":
+          proc = subprocess.run(
+              ["bash", "-lc", frame["command"]],
+              cwd=str(tmp_path),
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          await ws.send(
+              json.dumps({
+                  "type": "result",
+                  "id": req_id,
+                  "exit_code": proc.returncode,
+                  "stdout": proc.stdout,
+                  "stderr": proc.stderr,
+              })
+          )
+        elif ftype == "write_file":
+          p = pathlib.Path(frame["path"])
+          p.parent.mkdir(parents=True, exist_ok=True)
+          raw_bytes = (
+              base64.b64decode(frame["content_b64"])
+              if "content_b64" in frame
+              else frame["content"].encode("utf-8")
+          )
+          p.write_bytes(raw_bytes)
+          await ws.send(json.dumps({"type": "result", "id": req_id, "ok": True}))
+        elif ftype == "read_file":
+          p = pathlib.Path(frame["path"])
+          await ws.send(
+              json.dumps({
+                  "type": "result",
+                  "id": req_id,
+                  "content_b64": base64.b64encode(p.read_bytes()).decode("ascii"),
+              })
+          )
+  finally:
+    server.close()
+    await server.wait_closed()
+
+  assert out_file.exists()
+  assert json.loads(out_file.read_text(encoding="utf-8"))["margin"] == 1.75
+  types_seen = [f["type"] for f in seen_frames]
+  assert "exec" in types_seen  # survey & deliverable check
+  assert "write_file" in types_seen
+  assert "usage" in types_seen
+  assert types_seen[-1] == "done"
+  assert "margin 1.75" in seen_frames[-1]["final_message"]

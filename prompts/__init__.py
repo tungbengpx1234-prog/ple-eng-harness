@@ -1,0 +1,21 @@
+"""Prompt templates for the PLE physical-engineering agent harness."""
+
+from .engineering import (
+    DELIVERABLE_NUDGE_PROMPT,
+    DOMAIN_HELPERS_NOTE,
+    MCP_CATALOG_NOTE,
+    MCP_DIRECT_NOTE,
+    SUMMARY_PROMPT,
+    VERIFIER_SYSTEM_PROMPT,
+    WORKER_SYSTEM_PROMPT,
+)
+
+__all__ = [
+    "DELIVERABLE_NUDGE_PROMPT",
+    "DOMAIN_HELPERS_NOTE",
+    "MCP_CATALOG_NOTE",
+    "MCP_DIRECT_NOTE",
+    "SUMMARY_PROMPT",
+    "VERIFIER_SYSTEM_PROMPT",
+    "WORKER_SYSTEM_PROMPT",
+]
