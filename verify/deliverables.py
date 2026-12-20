@@ -17,8 +17,10 @@
 Parses expected deliverable file paths from the task instruction using generic
 patterns (zero task-specific hardcoding), filters pre-existing input files, and
 runs a deterministic validator inside the task container to confirm every file
-exists, is non-empty, opens cleanly in its declared format, has valid inner zip
-members, and contains no Excel formula errors or unresolved placeholders.
+exists, is non-empty, opens cleanly in its declared format, has populated
+worksheets and valid inner zip members, preserves input document fidelity when
+editing existing templates/specs, and contains no Excel formula errors, stub
+geometry, duplicate copy-pasted files, or unresolved placeholders.
 """
 
 from __future__ import annotations
@@ -115,8 +117,8 @@ def extract_deliverable_paths(
         continue
       if any(ch in raw for ch in ("*", "?", "<", ">", "{", "}")) or " " in raw:
         continue
-      is_explicit_out_dir = _is_explicit_output_path(raw)
       base_lower = posixpath.basename(raw).lower()
+      is_explicit_out_dir = _is_explicit_output_path(raw)
       if not is_explicit_out_dir and base_lower in _NON_DELIVERABLE_BASENAMES:
         continue
       if not is_explicit_out_dir and not has_output_ctx:
@@ -244,33 +246,235 @@ class DeliverableReport:
 
 
 _VERIFY_SCRIPT = r"""
-import csv, io, json, os, re, sys, zipfile
+import csv, hashlib, io, json, math, os, re, sys, zipfile
+import xml.etree.ElementTree as ET
 
 paths = json.loads(sys.argv[1])
 workdir = sys.argv[2]
 
-EXCEL_ERRORS = ('#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#NUM!')
+EXCEL_ERRORS = ('#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#NUM!', '#N/A', '#NULL!')
 PLACEHOLDER_RE = re.compile(r'\b(?:TODO|TBD|FIXME|PLACEHOLDER)\b|\[INSERT\b', re.I)
 
-def scan_xlsx_bytes(data):
+def _extract_docx_text_len(raw):
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw), 'r') as dzf:
+            if 'word/document.xml' not in set(dzf.namelist()):
+                return -1, 'missing word/document.xml'
+            bad = dzf.testzip()
+            if bad is not None:
+                return -1, f'corrupt docx member: {bad}'
+            xml_txt = dzf.read('word/document.xml').decode('utf-8', errors='replace')
+            full = re.sub(r'<[^>]+>', ' ', xml_txt)
+            full = re.sub(r'\s+', ' ', full).strip()
+            m = PLACEHOLDER_RE.search(full)
+            if m:
+                return -1, f'docx contains unresolved placeholder {m.group(0)!r}'
+            return len(full), ''
+    except Exception as exc:
+        return -1, f'invalid docx: {exc}'
+
+def _build_input_docx_index(root_dir):
+    idx = {}
+    if not root_dir or not os.path.isdir(root_dir):
+        return idx
+    skip_dirs = {'output', 'outputs', 'submission', '.git', '__pycache__', '.venv', 'node_modules'}
+    for r, dirs, files in os.walk(root_dir):
+        dirs[:] = [d for d in dirs if d.lower() not in skip_dirs]
+        for fn in files:
+            if fn.lower().endswith('.docx'):
+                fp = os.path.join(r, fn)
+                try:
+                    if os.path.getsize(fp) > 20 * 1024 * 1024:
+                        continue
+                    with open(fp, 'rb') as fh:
+                        tlen, err = _extract_docx_text_len(fh.read())
+                    if err == '' and tlen >= 5000:
+                        key = fn.lower()
+                        if tlen > idx.get(key, 0):
+                            idx[key] = tlen
+                except Exception:
+                    pass
+    return idx
+
+INPUT_DOCX_LEN = _build_input_docx_index(workdir)
+
+def check_docx_bytes(raw, name):
+    tlen, err = _extract_docx_text_len(raw)
+    if err:
+        return err, ''
+    base = os.path.basename(name).lower()
+    in_len = INPUT_DOCX_LEN.get(base, 0)
+    if in_len >= 5000 and tlen < int(in_len * 0.20):
+        pct = 100.0 * tlen / max(1, in_len)
+        return (
+            f'output docx {os.path.basename(name)} has only {tlen} chars ({pct:.1f}% of input '
+            f'template {in_len} chars); edit the original document in place instead of replacing '
+            f'it with a short summary'
+        ), ''
+    return '', f'valid .docx ({tlen} chars)'
+
+def scan_xlsx_bytes(data, label='workbook'):
     errs = []
+    empty_sheets = []
+    header_only_sheets = []
+    placeholders = []
+    total_data_rows = 0
+    total_formulas = 0
+    sheet_count = 0
     with zipfile.ZipFile(io.BytesIO(data), 'r') as xzf:
         bad = xzf.testzip()
         if bad is not None:
-            return f'corrupt xlsx member: {bad}'
+            return f'corrupt xlsx member: {bad}', ''
         names = set(xzf.namelist())
         if 'xl/workbook.xml' not in names:
-            return 'missing xl/workbook.xml'
-        for n in names:
-            if n.startswith('xl/worksheets/') and n.endswith('.xml'):
-                xml = xzf.read(n).decode('utf-8', errors='replace')
-                for token in EXCEL_ERRORS:
-                    if f'<v>{token}</v>' in xml or f'>{token}<' in xml:
-                        errs.append(f'{n}:{token}')
-                        break
+            return 'missing xl/workbook.xml', ''
+
+        # Load shared strings if present
+        shared_strings = []
+        if 'xl/sharedStrings.xml' in names:
+            try:
+                ss_root = ET.fromstring(xzf.read('xl/sharedStrings.xml'))
+                for si in ss_root.iter():
+                    if si.tag.endswith('}si') or si.tag == 'si':
+                        parts = [t.text or '' for t in si.iter() if t.tag.endswith('}t') or t.tag == 't']
+                        shared_strings.append(''.join(parts))
+            except Exception:
+                pass
+
+        # Map worksheet path -> friendly sheet name
+        sheet_map = {}
+        try:
+            wb_root = ET.fromstring(xzf.read('xl/workbook.xml'))
+            rel_map = {}
+            if 'xl/_rels/workbook.xml.rels' in names:
+                rel_root = ET.fromstring(xzf.read('xl/_rels/workbook.xml.rels'))
+                for rel in rel_root.iter():
+                    if rel.tag.endswith('}Relationship') or rel.tag == 'Relationship':
+                        rid = rel.attrib.get('Id', '')
+                        tgt = rel.attrib.get('Target', '').lstrip('/')
+                        if rid and tgt:
+                            rel_map[rid] = tgt if tgt.startswith('xl/') else f'xl/{tgt}'
+            for sh in wb_root.iter():
+                if sh.tag.endswith('}sheet') or sh.tag == 'sheet':
+                    sname = sh.attrib.get('name', '')
+                    rid = next((v for k, v in sh.attrib.items() if k.endswith('}id') or k == 'r:id'), '')
+                    if rid and rid in rel_map:
+                        sheet_map[rel_map[rid]] = sname
+        except Exception:
+            pass
+
+        sheet_files = sorted(n for n in names if n.startswith('xl/worksheets/') and n.endswith('.xml'))
+        sheet_count = len(sheet_files)
+        has_content_types = '[Content_Types].xml' in names
+
+        for n in sheet_files:
+            sname = sheet_map.get(n, os.path.basename(n))
+            raw_xml = xzf.read(n)
+            xml_str = raw_xml.decode('utf-8', errors='replace')
+            for token in EXCEL_ERRORS:
+                if f'<v>{token}</v>' in xml_str or f'>{token}<' in xml_str:
+                    errs.append(f'{sname}:{token}')
+                    break
+            if not has_content_types:
+                continue
+            try:
+                sroot = ET.fromstring(raw_xml)
+                non_empty_rows = 0
+                max_row_text = 0
+                for row_el in sroot.iter():
+                    if not (row_el.tag.endswith('}row') or row_el.tag == 'row'):
+                        continue
+                    row_vals = []
+                    for c_el in row_el:
+                        if not (c_el.tag.endswith('}c') or c_el.tag == 'c'):
+                            continue
+                        ctype = c_el.attrib.get('t', '')
+                        val_txt = ''
+                        for child in c_el:
+                            ctag = child.tag.split('}')[-1]
+                            if ctag == 'f':
+                                total_formulas += 1
+                                if child.text:
+                                    val_txt = '=' + child.text
+                            elif ctag == 'v' and child.text is not None:
+                                if ctype == 's':
+                                    try:
+                                        val_txt = shared_strings[int(child.text)]
+                                    except Exception:
+                                        val_txt = child.text
+                                else:
+                                    val_txt = child.text
+                            elif ctag == 'is':
+                                parts = [t.text or '' for t in child.iter() if t.tag.split('}')[-1] == 't']
+                                val_txt = ''.join(parts)
+                        if val_txt.strip() != '':
+                            row_vals.append(val_txt.strip())
+                            if val_txt.strip() in EXCEL_ERRORS:
+                                errs.append(f'{sname}:{val_txt.strip()}')
+                            m = PLACEHOLDER_RE.search(val_txt)
+                            if m and len(placeholders) < 3:
+                                placeholders.append(f'{sname}:{m.group(0)!r}')
+                    if row_vals:
+                        non_empty_rows += 1
+                        rlen = len(' '.join(row_vals))
+                        if rlen > max_row_text:
+                            max_row_text = rlen
+                if non_empty_rows == 0:
+                    empty_sheets.append(sname)
+                elif non_empty_rows == 1 and max_row_text < 120:
+                    header_only_sheets.append(sname)
+                else:
+                    total_data_rows += max(0, non_empty_rows - 1)
+            except Exception as exc:
+                return f'failed to parse worksheet {sname}: {exc}', ''
+
     if errs:
-        return f'Excel formula errors detected: {", ".join(errs[:5])}'
-    return ''
+        return f'Excel formula errors detected: {", ".join(sorted(set(errs))[:5])}', ''
+    if empty_sheets:
+        return f'empty worksheet(s) with 0 cells: {", ".join(empty_sheets[:6])}', ''
+    if header_only_sheets:
+        return f'header-only worksheet(s) with 0 data rows: {", ".join(header_only_sheets[:6])}', ''
+    if placeholders:
+        return f'unresolved placeholder(s) in workbook: {", ".join(placeholders)}', ''
+    return '', f'valid .xlsx ({sheet_count} sheets, {total_data_rows} data rows, {total_formulas} formulas)'
+
+def check_dxf_bytes(raw, label='drawing.dxf'):
+    if len(raw) < 100:
+        return f'{label}: stub/corrupt DXF ({len(raw)} B)', ''
+    txt = raw.decode('utf-8', errors='replace')
+    if 'SECTION' not in txt or 'EOF' not in txt:
+        return f'{label}: missing DXF SECTION/EOF markers', ''
+    return '', f'valid .dxf ({len(raw)} B)'
+
+def check_pdf_bytes(raw, label='document.pdf'):
+    if not raw[:8].startswith(b'%PDF-'):
+        return f'{label}: missing %PDF- header', ''
+    if len(raw) < 700 or b'%%EOF' not in raw[-1024:]:
+        return f'{label}: stub or truncated PDF ({len(raw)} B)', ''
+    return '', f'valid .pdf ({len(raw)} B)'
+
+def check_ifc_path(path):
+    with open(path, 'r', encoding='utf-8', errors='replace') as fh:
+        head = fh.read(512)
+    if 'ISO-10303-21' not in head:
+        return 'missing ISO-10303-21 STEP header', ''
+    try:
+        import ifcopenshell
+        model = ifcopenshell.open(path)
+        elems = model.by_type('IfcElement')
+        if len(elems) == 0:
+            return 'IFC model contains 0 IfcElement entities (empty spatial stub)', ''
+        pts = model.by_type('IfcCartesianPoint')
+        for pt in pts[:5000]:
+            coords = getattr(pt, 'Coordinates', ()) or ()
+            for c in coords:
+                if not isinstance(c, (int, float)) or not math.isfinite(c) or abs(c) > 1e9:
+                    return f'IFC contains invalid/extreme coordinate {c!r}', ''
+        return '', f'valid {model.schema} IFC ({len(list(model))} entities, {len(elems)} IfcElement)'
+    except ImportError:
+        return '', 'valid IFC STEP header'
+    except Exception as exc:
+        return f'ifcopenshell failed to parse IFC: {exc}', ''
 
 def check_zip_members(zf):
     infos = [i for i in zf.infolist() if not i.is_dir()]
@@ -279,10 +483,32 @@ def check_zip_members(zf):
     zero_files = [i.filename for i in infos if i.file_size == 0]
     if zero_files:
         return f'empty (0-byte) zip members: {", ".join(zero_files[:5])}', ''
+
+    # Detect duplicate nested paths (e.g. foo.xlsx and pkg/output/foo.xlsx)
+    norm_names = [i.filename.lstrip('./') for i in infos]
+    norm_set = set(norm_names)
+    for n in norm_names:
+        for other in norm_set:
+            if other != n and other.endswith('/' + n):
+                return f'duplicate nested zip paths: {n!r} and {other!r}', ''
+
     warnings = []
+    seen_hashes = {}
+    xlsx_summaries = []
     for info in infos:
         ext = os.path.splitext(info.filename)[1].lower()
         raw = zf.read(info.filename)
+        if ext in ('.xlsx', '.dxf', '.ifc', '.pdf') and len(raw) >= 256:
+            h = hashlib.sha256(raw).hexdigest()
+            prev = seen_hashes.get((ext, h))
+            if prev is not None and os.path.basename(prev).lower() != os.path.basename(info.filename).lower():
+                warnings.append(
+                    f'identical duplicate {ext} files in zip ({prev} == {info.filename}); '
+                    f'each deliverable must be computed for its own system/case'
+                )
+            else:
+                seen_hashes[(ext, h)] = info.filename
+
         if ext == '.json':
             try:
                 txt = raw.decode('utf-8')
@@ -290,16 +516,26 @@ def check_zip_members(zf):
             except Exception as exc:
                 return f'invalid JSON member {info.filename}: {exc}', ''
         elif ext == '.xlsx':
-            err = scan_xlsx_bytes(raw)
+            err, xdet = scan_xlsx_bytes(raw, info.filename)
             if err:
                 return f'{info.filename}: {err}', ''
+            xlsx_summaries.append(f'{os.path.basename(info.filename)}[{xdet}]')
         elif ext == '.docx':
-            with zipfile.ZipFile(io.BytesIO(raw), 'r') as dzf:
-                if 'word/document.xml' not in set(dzf.namelist()):
-                    return f'{info.filename}: missing word/document.xml', ''
+            err, _ = check_docx_bytes(raw, info.filename)
+            if err:
+                return f'{info.filename}: {err}', ''
         elif ext == '.pdf':
-            if not raw[:8].startswith(b'%PDF-'):
-                return f'{info.filename}: missing %PDF- header', ''
+            err, _ = check_pdf_bytes(raw, info.filename)
+            if err:
+                return err, ''
+        elif ext == '.dxf':
+            err, _ = check_dxf_bytes(raw, info.filename)
+            if err:
+                return err, ''
+        elif ext == '.csv':
+            rows = [r for r in csv.reader(io.StringIO(raw.decode('utf-8', errors='replace'))) if any(c.strip() for c in r)]
+            if len(rows) < 2:
+                return f'{info.filename}: CSV has fewer than 2 non-empty rows (header-only or empty)', ''
         elif ext == '.ifc':
             head = raw[:256].decode('utf-8', errors='replace')
             if 'ISO-10303-21' not in head:
@@ -311,7 +547,8 @@ def check_zip_members(zf):
                 warnings.append(f'{info.filename} contains placeholder {m.group(0)!r}')
     if warnings:
         return '; '.join(warnings[:3]), ''
-    return '', f'valid .zip archive ({len(infos)} non-empty files verified)'
+    extra = f'; {", ".join(xlsx_summaries[:4])}' if xlsx_summaries else ''
+    return '', f'valid .zip archive ({len(infos)} non-empty files verified{extra})'
 
 def check_one(path):
     if not os.path.exists(path):
@@ -334,38 +571,28 @@ def check_one(path):
                     return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
         elif ext == '.xlsx':
             with open(path, 'rb') as fh:
-                err = scan_xlsx_bytes(fh.read())
+                err, detail = scan_xlsx_bytes(fh.read(), os.path.basename(path))
             if err:
                 return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
-            with zipfile.ZipFile(path, 'r') as zf:
-                detail = f'valid .xlsx workbook ({len(zf.namelist())} entries, 0 formula errors)'
         elif ext == '.docx':
-            with zipfile.ZipFile(path, 'r') as zf:
-                bad = zf.testzip()
-                if bad is not None:
-                    return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': f'corrupt docx member: {bad}'}
-                names = set(zf.namelist())
-                if 'word/document.xml' not in names:
-                    return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': 'missing word/document.xml'}
-                detail = f'valid .docx document ({len(names)} entries)'
+            with open(path, 'rb') as fh:
+                err, detail = check_docx_bytes(fh.read(), path)
+            if err:
+                return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
         elif ext == '.pdf':
             with open(path, 'rb') as fh:
-                head = fh.read(8)
-            if not head.startswith(b'%PDF-'):
-                return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': 'missing %PDF- header'}
-            detail = 'valid PDF header'
+                err, detail = check_pdf_bytes(fh.read(), os.path.basename(path))
+            if err:
+                return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
+        elif ext == '.dxf':
+            with open(path, 'rb') as fh:
+                err, detail = check_dxf_bytes(fh.read(), os.path.basename(path))
+            if err:
+                return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
         elif ext == '.ifc':
-            with open(path, 'r', encoding='utf-8', errors='replace') as fh:
-                head = fh.read(512)
-            if 'ISO-10303-21' not in head:
-                return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': 'missing ISO-10303-21 STEP header'}
-            detail = 'valid IFC STEP header'
-            try:
-                import ifcopenshell
-                model = ifcopenshell.open(path)
-                detail = f'valid {model.schema} IFC ({len(list(model))} entities)'
-            except ImportError:
-                pass
+            err, detail = check_ifc_path(path)
+            if err:
+                return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
         elif ext == '.json':
             with open(path, 'r', encoding='utf-8') as fh:
                 txt = fh.read()
@@ -380,9 +607,9 @@ def check_one(path):
             detail = f'valid Python syntax ({len(src.splitlines())} lines)'
         elif ext == '.csv':
             with open(path, 'r', encoding='utf-8', errors='replace', newline='') as fh:
-                rows = list(csv.reader(fh))
-            if not rows:
-                return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': 'CSV has 0 rows'}
+                rows = [r for r in csv.reader(fh) if any(c.strip() for c in r)]
+            if len(rows) < 2:
+                return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': 'CSV has fewer than 2 non-empty rows (header-only or empty)'}
             detail = f'valid CSV ({len(rows)} rows)'
         else:
             detail = f'non-empty file ({size} B)'
@@ -416,8 +643,6 @@ async def verify_deliverables(
     timeout_sec: int = 30,
 ) -> DeliverableReport:
   """Runs deterministic format & completeness verification inside the container."""
-  # Always scan output/submission directories even when no literal filename was parsed.
-
   cmd = (
       f"python3 -c {shlex.quote(_VERIFY_SCRIPT)}"
       f" {shlex.quote(json.dumps(expected_paths))}"

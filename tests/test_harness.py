@@ -778,3 +778,154 @@ async def test_verify_deliverables_rejects_corrupt_discovered_docx(tmp_path):
   assert not report.all_passed
   assert len(report.invalid) == 1
   assert "memo.docx" in report.invalid[0].path
+
+
+# ---------------------------------------------------------------------------
+# 6. Deep Deliverable Integrity Gate tests (xlsx sheets, zip dedup, docx fidelity, dxf/pdf/csv)
+# ---------------------------------------------------------------------------
+
+
+def _make_xlsx(path, sheets):
+  """Creates a valid OpenXML .xlsx file using Python stdlib only."""
+  with zipfile.ZipFile(path, "w") as zf:
+    zf.writestr("[Content_Types].xml", "<Types/>")
+    sh_xml = []
+    rel_xml = []
+    for idx, (name, rows) in enumerate(sheets, start=1):
+      sh_xml.append(f'<sheet name="{name}" sheetId="{idx}" r:id="rId{idx}"/>')
+      rel_xml.append(f'<Relationship Id="rId{idx}" Target="worksheets/sheet{idx}.xml"/>')
+      row_xml = []
+      for r_i, row in enumerate(rows, start=1):
+        cells = []
+        for c_i, val in enumerate(row, start=1):
+          if isinstance(val, str) and val.startswith("="):
+            cells.append(f'<c r="A{r_i}"><f>{val[1:]}</f><v>192</v></c>')
+          elif isinstance(val, (int, float)):
+            cells.append(f'<c r="A{r_i}"><v>{val}</v></c>')
+          else:
+            cells.append(f'<c r="A{r_i}" t="inlineStr"><is><t>{val}</t></is></c>')
+        row_xml.append(f'<row r="{r_i}">{"".join(cells)}</row>')
+      zf.writestr(f"xl/worksheets/sheet{idx}.xml", f'<worksheet><sheetData>{"".join(row_xml)}</sheetData></worksheet>')
+    zf.writestr(
+        "xl/workbook.xml",
+        f'<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{"".join(sh_xml)}</sheets></workbook>',
+    )
+    zf.writestr(
+        "xl/_rels/workbook.xml.rels",
+        f'<Relationships>{"".join(rel_xml)}</Relationships>',
+    )
+
+
+@pytest.mark.asyncio
+async def test_verify_deliverables_catches_empty_and_header_only_xlsx_sheets(tmp_path):
+  session = LocalFakeSession(tmp_path, "Check xlsx sheets")
+
+  # 1. Header-only sheet -> must fail
+  hdr_only = tmp_path / "header_only.xlsx"
+  _make_xlsx(hdr_only, [("Diaphragm", [["Zone", "Shear_plf", "Capacity_plf", "DCR"]])])
+
+  # 2. Empty default Sheet alongside populated sheet -> must fail
+  empty_tab = tmp_path / "empty_tab.xlsx"
+  _make_xlsx(empty_tab, [("Sheet", []), ("Summary", [["Item", "Value"], ["A1", 100.0]])])
+
+  # 3. Populated multi-sheet workbook with live formula -> must pass
+  good_wb_path = tmp_path / "populated.xlsx"
+  _make_xlsx(good_wb_path, [("Calc", [["Load_kN", "Factor", "Factored_kN"], [120.0, 1.6, "=A2*B2"]])])
+
+  rep = await verify_deliverables(
+      session, [str(hdr_only), str(empty_tab), str(good_wb_path)]
+  )
+  by_path = {i.path: i for i in rep.items}
+  assert by_path[str(hdr_only)].valid_format is False
+  assert "header-only" in by_path[str(hdr_only)].error.lower()
+  assert by_path[str(empty_tab)].valid_format is False
+  assert "empty worksheet" in by_path[str(empty_tab)].error.lower()
+  assert by_path[str(good_wb_path)].valid_format is True
+  assert "1 formulas" in by_path[str(good_wb_path)].detail
+
+
+@pytest.mark.asyncio
+async def test_verify_deliverables_catches_zip_duplicates_and_copy_paste(tmp_path):
+  session = LocalFakeSession(tmp_path, "Check zip hygiene")
+
+  # Duplicate nested path
+  dup_nest = tmp_path / "dup_nest.zip"
+  with zipfile.ZipFile(dup_nest, "w") as zf:
+    zf.writestr("report.md", "# Report\nComplete engineering results.")
+    zf.writestr("pkg/output/report.md", "# Report\nComplete engineering results.")
+
+  # Byte-identical distinct DXF files
+  dxf_body = ("0\nSECTION\n2\nENTITIES\n" + "0\nLINE\n8\n0\n10\n0.0\n20\n0.0\n" * 10 + "0\nENDSEC\n0\nEOF\n")
+  dup_hash = tmp_path / "dup_hash.zip"
+  with zipfile.ZipFile(dup_hash, "w") as zf:
+    zf.writestr("CT_SCHEDULE_CUP.dxf", dxf_body)
+    zf.writestr("CT_SCHEDULE_ANNEX.dxf", dxf_body)
+
+  # Stub DXF (6 bytes)
+  stub_dxf = tmp_path / "stub_dxf.zip"
+  with zipfile.ZipFile(stub_dxf, "w") as zf:
+    zf.writestr("plan.dxf", "0\nEOF\n")
+
+  rep = await verify_deliverables(
+      session, [str(dup_nest), str(dup_hash), str(stub_dxf)]
+  )
+  by_path = {i.path: i for i in rep.items}
+  assert by_path[str(dup_nest)].valid_format is False
+  assert "duplicate nested" in by_path[str(dup_nest)].error.lower()
+  assert by_path[str(dup_hash)].valid_format is False
+  assert "identical duplicate" in by_path[str(dup_hash)].error.lower()
+  assert by_path[str(stub_dxf)].valid_format is False
+  assert "stub/corrupt dxf" in by_path[str(stub_dxf)].error.lower()
+
+
+@pytest.mark.asyncio
+async def test_verify_deliverables_docx_template_fidelity_guard(tmp_path):
+  session = LocalFakeSession(tmp_path, "Check docx fidelity")
+
+  # Pre-existing full-length input guide spec (> 5000 chars)
+  in_dir = tmp_path / "inputs" / "specs"
+  in_dir.mkdir(parents=True)
+  long_text = "PART 1 GENERAL. Section 26 24 13 Switchboards requirement clause. " * 120
+  in_docx = in_dir / "26 24 13 SWITCHBOARDS.docx"
+  with zipfile.ZipFile(in_docx, "w") as zf:
+    zf.writestr("word/document.xml", f"<w:document><w:body><w:p><w:t>{long_text}</w:t></w:p></w:body></w:document>")
+
+  out_dir = tmp_path / "output" / "specs"
+  out_dir.mkdir(parents=True)
+
+  # Truncated 1% summary overwrite -> must fail
+  bad_out = out_dir / "26 24 13 SWITCHBOARDS.docx"
+  with zipfile.ZipFile(bad_out, "w") as zf:
+    zf.writestr("word/document.xml", "<w:document><w:body><w:p><w:t>Short summary of edits.</w:t></w:p></w:body></w:document>")
+
+  rep1 = await verify_deliverables(session, [str(bad_out)])
+  assert rep1.items[0].valid_format is False
+  assert "edit the original document in place" in rep1.items[0].error.lower()
+
+  # Properly edited in place (preserving full length) -> must pass
+  with zipfile.ZipFile(bad_out, "w") as zf:
+    zf.writestr("word/document.xml", f"<w:document><w:body><w:p><w:t>{long_text} Edited rating 4000A.</w:t></w:p></w:body></w:document>")
+
+  rep2 = await verify_deliverables(session, [str(bad_out)])
+  assert rep2.items[0].valid_format is True
+
+
+@pytest.mark.asyncio
+async def test_verify_deliverables_rejects_stub_pdf_and_header_only_csv(tmp_path):
+  session = LocalFakeSession(tmp_path, "Check pdf and csv")
+  stub_pdf = tmp_path / "calc.pdf"
+  stub_pdf.write_bytes(b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n")
+
+  hdr_csv = tmp_path / "register.csv"
+  hdr_csv.write_text("ID,Requirement,Status\n", encoding="utf-8")
+
+  good_csv = tmp_path / "good.csv"
+  good_csv.write_text("ID,Requirement,Status\nR01,Min clearance 100mm,PASS\n", encoding="utf-8")
+
+  rep = await verify_deliverables(session, [str(stub_pdf), str(hdr_csv), str(good_csv)])
+  by_path = {i.path: i for i in rep.items}
+  assert by_path[str(stub_pdf)].valid_format is False
+  assert "stub or truncated pdf" in by_path[str(stub_pdf)].error.lower()
+  assert by_path[str(hdr_csv)].valid_format is False
+  assert "fewer than 2" in by_path[str(hdr_csv)].error.lower()
+  assert by_path[str(good_csv)].valid_format is True

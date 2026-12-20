@@ -141,7 +141,7 @@ class HarnessConfig:
   max_steps: int = 80
   max_verify_rounds: int = 2
   max_verifier_steps: int = 12
-  max_deliverable_nudges: int = 2
+  max_deliverable_nudges: int = 3
   max_budget_usd: float = 15.0
   tool_result_chars: int = 24_000
   finish_margin_sec: float = 600.0
@@ -172,7 +172,7 @@ class HarnessConfig:
         max_verify_rounds=int(os.environ.get("MAX_VERIFY_ROUNDS", "2")),
         max_verifier_steps=int(os.environ.get("MAX_VERIFIER_STEPS", "12")),
         max_deliverable_nudges=int(
-            os.environ.get("MAX_DELIVERABLE_NUDGES", "2")
+            os.environ.get("MAX_DELIVERABLE_NUDGES", "3")
         ),
         max_budget_usd=float(os.environ.get("MAX_TASK_BUDGET_USD", "15.0")),
         tool_result_chars=int(os.environ.get("TOOL_RESULT_CHARS", "24000")),
