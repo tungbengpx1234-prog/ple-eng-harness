@@ -197,7 +197,7 @@ def fig2(rows, path: Path):
   W, H = 2300, 1500
   img = Image.new("RGB", (W, H), "white")
   d = ImageDraw.Draw(img)
-  d.text((60, 36), "Figure 2. PLE dev set (29 tasks): official score vs. cache-adjusted gpt-4.1-mini cost", font=font(40, True), fill="#1a1a1a")
+  d.text((60, 36), "Figure 2. PLE dev set (29 tasks): local dev score vs. cache-adjusted gpt-4.1-mini cost", font=font(40, True), fill="#1a1a1a")
   d.text((60, 98), "Estimated cost, reported model: operator-reported gpt-4.1-mini worker via local alias proxy. Worker-only estimate from trajectory tokens at $0.40 / $0.10 / $1.60 per 1M; not an invoice.", font=font(22), fill="#444444")
 
   left, right, top, bottom = 170, 1560, 180, 1320
@@ -230,7 +230,7 @@ def fig2(rows, path: Path):
   w, _ = text_size(d, lab, font(28))
   d.text(((left + right) / 2 - w / 2, bottom + 62), lab, font=font(28), fill="#1a1a1a")
   ylab = Image.new("RGBA", (520, 50), (255, 255, 255, 0))
-  ImageDraw.Draw(ylab).text((0, 0), "Official task score", font=font(28), fill="#1a1a1a")
+  ImageDraw.Draw(ylab).text((0, 0), "Local dev score", font=font(28), fill="#1a1a1a")
   ylab = ylab.rotate(90, expand=True)
   img.paste(ylab, (40, (top + bottom) // 2 - 260), ylab)
 
