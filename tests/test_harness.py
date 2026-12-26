@@ -241,7 +241,7 @@ def test_submission_yaml_valid_with_kit_spec():
   raw = (HARNESS_ROOT / "submission.yaml").read_text(encoding="utf-8")
   sub = kit_spec.parse(raw)
   assert sub.name == "ple-eng-harness"
-  assert sub.model.api == "google-cloud/claude-opus-5-5"
+  assert sub.model.api == "google-cloud/gemini-4-neon"
   assert "serve.py" in sub.serve
 
   # Verify clean switching to Stage 2 hydrogen & local OpenAI without code hacks
@@ -1783,7 +1783,7 @@ def test_round2_submission_limits_and_token_cap_default(monkeypatch):
   assert str(env["MAX_STEPS"]) == "500"
   assert str(env["MAX_DELIVERABLE_NUDGES"]) == "8"
   assert str(env["MAX_TASK_TOKENS"]) == "90000000"
-  assert data["model_api"] == "google-cloud/claude-opus-5-5"
+  assert data["model_api"] == "google-cloud/gemini-4-neon"
   for key in ("MAX_TASK_TOKENS", "MAX_STEPS", "MAX_TASK_BUDGET_USD", "MAX_DELIVERABLE_NUDGES"):
     monkeypatch.delenv(key, raising=False)
   cfg = harness.HarnessConfig.from_env()
