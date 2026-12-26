@@ -25,7 +25,7 @@ _HARD_CONSTRAINT_RE = re.compile(
     r"\[HARD_CONSTRAINT\]|hard\s+constraint|safety\s+factor|violation|exceeds\s+limit|out\s+of\s+bounds",
     re.I,
 )
-_NUMBERED_ITEM_RE = re.compile(r"^\s*(?:\d+[.)]|[-*])\s+(.+)$")
+_NUMBERED_ITEM_RE = re.compile(r"^[ \t]*(?:\d+[.)]|[-*])[ \t]+(\S.*)$")
 
 
 @dataclass

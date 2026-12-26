@@ -498,8 +498,12 @@ class OutOfTime(Exception):
   """Raised when the task deadline does not leave enough time for another call."""
 
 
-class CutOff(asyncio.TimeoutError):
-  """Raised when an active LLM stream is cut off by the task deadline."""
+class CutOff(TimeoutError):
+  """Raised when an active LLM stream is cut off by the task deadline.
+
+  On Python 3.11+, asyncio.TimeoutError is the builtin TimeoutError. Inheriting
+  the builtin keeps the same runtime MRO and lets analyzers see a BaseException.
+  """
 
 
 class StreamBadRequest(openai.OpenAIError):
@@ -729,17 +733,20 @@ class EngineeringHarness:
         if self.config.enable_deliverable_check:
           dt0 = time.time()
           report = await verify_deliverables(
-              self.session, self.expected_deliverables
+              self.session,
+              self.expected_deliverables,
+              instruction=self.session.instruction,
           )
           self.telemetry.record_phase("deliverable_check", time.time() - dt0)
           self.telemetry.deliverables_verified = list(report.verified)
-          if not report.all_passed:
+          if not report.checked or not report.all_passed:
             if deliverable_nudges < self.config.max_deliverable_nudges:
               deliverable_nudges += 1
               nudges, head = 0, ""
               await self.session.log(
                   f"Deliverable gate nudge #{deliverable_nudges}: "
-                  f"missing={len(report.missing)} invalid={len(report.invalid)}"
+                  f"checked={report.checked} missing={len(report.missing)} "
+                  f"invalid={len(report.invalid)}"
               )
               self.messages.append({
                   "role": "user",
@@ -771,6 +778,35 @@ class EngineeringHarness:
           self.telemetry.record_phase("verify", time.time() - vt0)
           self.telemetry.verify_rounds += 1
           if verdict.passed:
+            # Re-open the closed package. A PASS summary is not evidence that
+            # the files on disk are complete.
+            if self.config.enable_deliverable_check:
+              report = await verify_deliverables(
+                  self.session,
+                  self.expected_deliverables,
+                  instruction=self.session.instruction,
+              )
+              self.telemetry.deliverables_verified = list(report.verified)
+              if not report.checked or not report.all_passed:
+                self.telemetry.verify_passed = False
+                if report.missing:
+                  self.telemetry.add_failure(FailureCategory.MISSING_DELIVERABLE)
+                if report.invalid or not report.checked:
+                  self.telemetry.add_failure(FailureCategory.DELIVERABLE_INVALID)
+                if deliverable_nudges < self.config.max_deliverable_nudges:
+                  deliverable_nudges += 1
+                  nudges, head = 0, ""
+                  self.messages.append({
+                      "role": "user",
+                      "content": DELIVERABLE_NUDGE_PROMPT.format(
+                          issues=report.format_issues()
+                      ),
+                  })
+                  continue
+                self.telemetry.record_phase("work", time.time() - work_t0)
+                return await self._finalize_and_log(
+                    text or self.session.final_message, "deliverable_invalid"
+                )
             self.telemetry.verify_passed = True
             self.telemetry.record_phase("work", time.time() - work_t0)
             return await self._finalize_and_log(
@@ -803,6 +839,23 @@ class EngineeringHarness:
             continue
           else:
             self.telemetry.add_failure(FailureCategory.VERIFY_EXHAUSTED)
+
+        if self.config.enable_deliverable_check:
+          report = await verify_deliverables(
+              self.session,
+              self.expected_deliverables,
+              instruction=self.session.instruction,
+          )
+          self.telemetry.deliverables_verified = list(report.verified)
+          if not report.checked or not report.all_passed:
+            if report.missing:
+              self.telemetry.add_failure(FailureCategory.MISSING_DELIVERABLE)
+            if report.invalid or not report.checked:
+              self.telemetry.add_failure(FailureCategory.DELIVERABLE_INVALID)
+            self.telemetry.record_phase("work", time.time() - work_t0)
+            return await self._finalize_and_log(
+                text or self.session.final_message, "deliverable_invalid"
+            )
 
         self.telemetry.record_phase("work", time.time() - work_t0)
         return await self._finalize_and_log(

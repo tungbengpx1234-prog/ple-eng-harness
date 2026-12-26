@@ -39,7 +39,11 @@ import harness
 import taskbridge
 from telemetry import FailureCategory, TaskTelemetry, estimate_cost_usd
 from tools.guards import BudgetGuard, LoopBreaker, clip_output
-from verify.deliverables import extract_deliverable_paths, verify_deliverables
+from verify.deliverables import (
+    extract_deliverable_paths,
+    extract_package_member_names,
+    verify_deliverables,
+)
 from verify.verifier import parse_verifier_verdict
 
 
@@ -384,7 +388,10 @@ async def test_verify_deliverables_checks_formats(tmp_path):
 
   docx_file = out / "report.docx"
   with zipfile.ZipFile(docx_file, "w") as zf:
-    zf.writestr("word/document.xml", "<w:document/>")
+    zf.writestr(
+        "word/document.xml",
+        "<w:document><w:body><w:p><w:t>Completed engineering memo with measured values and the governing clause.</w:t></w:p></w:body></w:document>",
+    )
 
   # Corrupt JSON and missing PDF
   bad_json = out / "bad.json"
@@ -402,6 +409,12 @@ async def test_verify_deliverables_checks_formats(tmp_path):
   assert set(report.verified) == {str(py_file), str(json_file), str(docx_file)}
 
 
+def test_cutoff_is_timeout_and_base_exception():
+  assert issubclass(harness.CutOff, TimeoutError)
+  assert issubclass(harness.CutOff, BaseException)
+  assert issubclass(harness.CutOff, asyncio.TimeoutError)
+
+
 def test_parse_verifier_verdict():
   v_pass = parse_verifier_verdict("PASS")
   assert v_pass.passed and not v_pass.issues
@@ -413,6 +426,9 @@ def test_parse_verifier_verdict():
   assert not v_fail.passed
   assert v_fail.has_hard_constraint_issue
   assert len(v_fail.issues) == 2
+
+  v_bullet = parse_verifier_verdict("- first defect\n* second defect")
+  assert v_bullet.issues == ["first defect", "second defect"]
 
 
 # ---------------------------------------------------------------------------
@@ -951,5 +967,389 @@ async def test_verify_deliverables_rejects_corrupt_pdf(tmp_path):
     except ImportError:
       has_pdf_lib = False
   if has_pdf_lib:
-    assert report.ok is False
+    assert report.all_passed is False
     assert any("corrupt PDF" in it.error or "0 pages" in it.error for it in report.items)
+
+
+def test_extract_unquoted_absolute_and_named_docx():
+  spill = (
+      "Put it in a memo. Save it as /filesystem/Memo_to_Callaway_Spillway_2026-10-31.docx."
+  )
+  paths = extract_deliverable_paths(spill, workdir="/filesystem")
+  assert "/filesystem/Memo_to_Callaway_Spillway_2026-10-31.docx" in paths
+
+  solar = (
+      "Return your work as a single Word document named "
+      "Municipal_Witness_Test_Package.docx, filed in the municipal folder."
+  )
+  paths = extract_deliverable_paths(solar, workdir="/app")
+  assert any(p.endswith("Municipal_Witness_Test_Package.docx") for p in paths)
+
+  site = (
+      "## Inputs\n"
+      "- `agent_view.json`: site geometry and network output schema.\n"
+      "- `submission/model.ifc`: a valid IFC header and empty site to build upon.\n"
+      "## Expected output\n"
+      "Submit `submission/model.ifc`.\n"
+  )
+  paths = extract_deliverable_paths(site, workdir="/app")
+  assert any(p.endswith("submission/model.ifc") for p in paths)
+  assert not any(p.endswith("agent_view.json") for p in paths)
+
+
+@pytest.mark.asyncio
+async def test_final_check_reopens_zip_and_blocks_incomplete_packages(tmp_path):
+  session = LocalFakeSession(tmp_path, "Write output/submission.zip")
+
+  tbd_zip = tmp_path / "tbd_report.zip"
+  with zipfile.ZipFile(tbd_zip, "w") as zf:
+    zf.writestr(
+        "conveyance_study_report.md",
+        "# Draft\n| C01 | To be determined |\nFurther iterations will fill the design.\n",
+    )
+
+  ident_zip = tmp_path / "identical.docx.zip"
+  docx_bytes_path = tmp_path / "one.docx"
+  with zipfile.ZipFile(docx_bytes_path, "w") as dz:
+    dz.writestr(
+        "word/document.xml",
+        "<w:document><w:body><w:p><w:t>SECTION NN NN NN template body text for the unfinished specification section.</w:t></w:p></w:body></w:document>",
+    )
+  raw = docx_bytes_path.read_bytes()
+  with zipfile.ZipFile(ident_zip, "w") as zf:
+    zf.writestr("specs/26_05_73.docx", raw)
+    zf.writestr("specs/26_20_00.docx", raw)
+
+  dummy = tmp_path / "dummy.xlsx"
+  _make_xlsx(
+      dummy,
+      [("ShearWalls", [["scenario", "line", "reaction_kips"], ["0", "0"]])],
+  )
+
+  bad_ifc = tmp_path / "model.ifc"
+  bad_ifc.write_text(
+      "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\n"
+      "#1=IFCPROJECT('x',$,$,$,$,$,$,(#2),#3);\n"
+      "ENDSEC;\nEND-ISO-10303-21;\n",
+      encoding="utf-8",
+  )
+
+  missing_zip = tmp_path / "missing.zip"
+  with zipfile.ZipFile(missing_zip, "w") as zf:
+    zf.writestr("design_basis.md", "# Design basis\nAll required calculations are complete.\n")
+
+  rep = await verify_deliverables(
+      session,
+      [str(tbd_zip), str(ident_zip), str(dummy), str(bad_ifc)],
+  )
+  by_path = {i.path: i for i in rep.items}
+  assert by_path[str(tbd_zip)].valid_format is False
+  assert "to be determined" in by_path[str(tbd_zip)].error.lower()
+  assert by_path[str(ident_zip)].valid_format is False
+  assert "identical duplicate" in by_path[str(ident_zip)].error.lower()
+  assert by_path[str(dummy)].valid_format is False
+  assert "dummy" in by_path[str(dummy)].error.lower() or "header-only" in by_path[str(dummy)].error.lower()
+  assert by_path[str(bad_ifc)].valid_format is False
+  assert "unreadable" in by_path[str(bad_ifc)].error.lower() or "missing data" in by_path[str(bad_ifc)].error.lower()
+
+  missing_rep = await verify_deliverables(
+      session,
+      [str(missing_zip)],
+      required_members=["lateral_schedule.xlsx", "design_basis.md"],
+  )
+  assert missing_rep.items[0].valid_format is False
+  assert "missing required" in missing_rep.items[0].error.lower()
+  assert "lateral_schedule.xlsx" in extract_package_member_names(
+      "Submit output/submission.zip containing lateral_schedule.xlsx and design_basis.md."
+  )
+
+
+def test_all_passed_fails_closed_when_unchecked_or_empty():
+  from verify.deliverables import DeliverableReport
+
+  unchecked = DeliverableReport(expected=["/app/output/a.csv"], items=[], checked=False)
+  assert unchecked.all_passed is False
+
+  empty_checked = DeliverableReport(expected=["/app/output/a.csv"], items=[], checked=True)
+  assert empty_checked.all_passed is False
+
+
+@pytest.mark.asyncio
+async def test_validator_report_survives_stderr_and_rejects_bad_schema(tmp_path):
+  out = tmp_path / "output"
+  out.mkdir()
+  report_csv = out / "report.csv"
+  report_csv.write_text("id,value\nA1,12\n", encoding="utf-8")
+
+  class ScriptedSession:
+    workdir = str(tmp_path)
+    instruction = "Save output/report.csv"
+
+    def __init__(self, stdout: str, stderr: str = "", output: str | None = None):
+      self.stdout = stdout
+      self.stderr = stderr
+      self.output = output
+
+    async def exec(self, command: str, timeout_sec: int = 90):
+      payload = {
+          "exit_code": 0,
+          "stdout": self.stdout,
+          "stderr": self.stderr,
+      }
+      if self.output is not None:
+        payload["output"] = self.output
+      return payload
+
+  good = (
+      'DELIVERABLE_REPORT:{"items":[{"path":"%s","exists":true,'
+      '"size_bytes":12,"valid_format":true,"detail":"ok","error":""}],'
+      '"discovered_outputs":[]}'
+  ) % report_csv
+  noisy = await verify_deliverables(
+      ScriptedSession(good, stderr="incorrect startxref pointer(1)\nparsing for Object Streams"),
+      [str(report_csv)],
+  )
+  assert noisy.checked is True
+  assert noisy.all_passed is True
+
+  combined = await verify_deliverables(
+      ScriptedSession("", output=good + "\nincorrect startxref pointer(1)\n"),
+      [str(report_csv)],
+  )
+  assert combined.checked is True
+  assert combined.all_passed is True
+
+  for bad in ("not json", "{}", '{"items": []}'):
+    rep = await verify_deliverables(ScriptedSession(bad), [str(report_csv)])
+    assert rep.checked is False
+    assert rep.all_passed is False
+
+
+@pytest.mark.asyncio
+async def test_missing_output_is_not_satisfied_by_input_basename(tmp_path):
+  inputs = tmp_path / "inputs"
+  inputs.mkdir()
+  (inputs / "report.csv").write_text("id,value\nA1,12\n", encoding="utf-8")
+  expected = tmp_path / "output" / "report.csv"
+  session = LocalFakeSession(tmp_path, "Save output/report.csv")
+  rep = await verify_deliverables(session, [str(expected)])
+  assert rep.checked is True
+  assert rep.all_passed is False
+  assert str(expected) in rep.missing
+
+  # Two output candidates must not silently satisfy the missing expected path.
+  (tmp_path / "output" / "a").mkdir(parents=True)
+  (tmp_path / "output" / "b").mkdir(parents=True)
+  (tmp_path / "output" / "a" / "report.csv").write_text("id,value\nA1,12\n", encoding="utf-8")
+  (tmp_path / "output" / "b" / "report.csv").write_text("id,value\nB2,3\n", encoding="utf-8")
+  rep2 = await verify_deliverables(session, [str(expected)])
+  assert rep2.all_passed is False
+  assert str(expected) in rep2.missing
+
+
+@pytest.mark.asyncio
+async def test_worker_loop_cannot_verified_pass_on_bad_validator_output(tmp_path):
+  instruction = "Save the result to `output/report.csv`."
+  (tmp_path / "output").mkdir()
+  (tmp_path / "output" / "report.csv").write_text("id,value\nA1,12\n", encoding="utf-8")
+
+  class BadValidatorSession(LocalFakeSession):
+    def __init__(self, workdir, instruction, payload: str):
+      super().__init__(workdir, instruction)
+      self.payload = payload
+
+    async def exec(self, command: str, timeout_sec: int = 120):
+      if "DELIVERABLE" in command or "python3 -c" in command:
+        return types.SimpleNamespace(exit_code=0, stdout=self.payload, stderr="")
+      return await super().exec(command, timeout_sec=timeout_sec)
+
+  for payload in ("not json", "{}", '{"items": []}'):
+    session = BadValidatorSession(tmp_path, instruction, payload)
+    client = FakeOpenAIClient([
+        {"content": "Finished output/report.csv."},
+        {"content": "PASS"},
+    ])
+    cfg = harness.HarnessConfig(
+        model_api="google-cloud/gemini-4-neon",
+        model_name="gemini-4-neon",
+        enable_survey=False,
+        enable_deliverable_check=True,
+        enable_verifier=True,
+        max_deliverable_nudges=0,
+        max_verify_rounds=1,
+    )
+    agent = harness.EngineeringHarness(session, config=cfg, client=client)
+    await agent.run()
+    assert agent.telemetry.verify_passed is not True
+    # termination is stored by finalize; read the last persisted reason via telemetry
+    assert agent.telemetry.termination_reason != "verified_pass"
+    assert agent.telemetry.termination_reason != "completed"
+
+
+@pytest.mark.asyncio
+async def test_string_false_booleans_are_rejected(tmp_path):
+  report_csv = tmp_path / "output" / "report.csv"
+  report_csv.parent.mkdir()
+  report_csv.write_text("id,value\nA1,12\n", encoding="utf-8")
+  payload = (
+      'DELIVERABLE_REPORT:{"items":[{"path":"%s","exists":"false",'
+      '"size_bytes":12,"valid_format":"false","detail":"","error":""}],'
+      '"discovered_outputs":[]}'
+  ) % report_csv
+
+  class ScriptedSession:
+    workdir = str(tmp_path)
+    instruction = "Save output/report.csv"
+
+    async def exec(self, command: str, timeout_sec: int = 90):
+      return {"exit_code": 0, "stdout": payload, "stderr": ""}
+
+  rep = await verify_deliverables(ScriptedSession(), [str(report_csv)])
+  assert rep.checked is False
+  assert rep.all_passed is False
+
+
+@pytest.mark.asyncio
+async def test_marked_invalid_report_is_not_overridden_by_later_json(tmp_path):
+  report_csv = tmp_path / "output" / "report.csv"
+  report_csv.parent.mkdir()
+  report_csv.write_text("id,value\nA1,12\n", encoding="utf-8")
+  marked = (
+      'DELIVERABLE_REPORT:{"items":[{"path":"%s","exists":false,'
+      '"size_bytes":0,"valid_format":false,"detail":"","error":"missing"}]}'
+  ) % report_csv
+  later = (
+      '{"items":[{"path":"%s","exists":true,"size_bytes":12,'
+      '"valid_format":true,"detail":"ok","error":""}]}'
+  ) % report_csv
+
+  class ScriptedSession:
+    workdir = str(tmp_path)
+    instruction = "Save output/report.csv"
+
+    async def exec(self, command: str, timeout_sec: int = 90):
+      return {"exit_code": 0, "stdout": marked + "\n" + later, "stderr": ""}
+
+  rep = await verify_deliverables(ScriptedSession(), [str(report_csv)])
+  assert rep.checked is True
+  assert rep.all_passed is False
+  assert str(report_csv) in rep.missing
+
+  class BrokenMarkerSession(ScriptedSession):
+    async def exec(self, command: str, timeout_sec: int = 90):
+      return {
+          "exit_code": 0,
+          "stdout": "DELIVERABLE_REPORT:{not json}\n" + later,
+          "stderr": "",
+      }
+
+  broken = await verify_deliverables(BrokenMarkerSession(), [str(report_csv)])
+  assert broken.checked is False
+  assert broken.all_passed is False
+
+
+@pytest.mark.asyncio
+async def test_one_output_file_cannot_satisfy_two_expected_paths(tmp_path):
+  leftover = tmp_path / "output" / "c"
+  leftover.mkdir(parents=True)
+  (leftover / "report.csv").write_text("id,value\nA1,12\n", encoding="utf-8")
+  expected_a = tmp_path / "output" / "a" / "report.csv"
+  expected_b = tmp_path / "output" / "b" / "report.csv"
+  session = LocalFakeSession(tmp_path, "Save output/a/report.csv and output/b/report.csv")
+  rep = await verify_deliverables(session, [str(expected_a), str(expected_b)])
+  assert rep.checked is True
+  assert rep.all_passed is False
+  assert str(expected_a) in rep.missing
+  assert str(expected_b) in rep.missing
+
+
+@pytest.mark.asyncio
+async def test_unique_output_alias_still_maps_one_missing_expected(tmp_path):
+  alias_dir = tmp_path / "output" / "c"
+  alias_dir.mkdir(parents=True)
+  (alias_dir / "report.csv").write_text("id,value\nA1,12\n", encoding="utf-8")
+  expected = tmp_path / "output" / "report.csv"
+  session = LocalFakeSession(tmp_path, "Save output/report.csv")
+  rep = await verify_deliverables(session, [str(expected)])
+  assert rep.checked is True
+  assert rep.all_passed is True
+
+
+@pytest.mark.asyncio
+async def test_worker_loop_rejects_residual_schema_marker_and_alias_cases(tmp_path):
+  instruction = "Save the result to `output/report.csv`."
+  (tmp_path / "output").mkdir()
+  report_csv = tmp_path / "output" / "report.csv"
+  report_csv.write_text("id,value\nA1,12\n", encoding="utf-8")
+  expected = str(report_csv)
+
+  class BadValidatorSession(LocalFakeSession):
+    def __init__(self, workdir, instruction, payload: str):
+      super().__init__(workdir, instruction)
+      self.payload = payload
+
+    async def exec(self, command: str, timeout_sec: int = 120):
+      if "DELIVERABLE" in command or "python3 -c" in command:
+        return types.SimpleNamespace(exit_code=0, stdout=self.payload, stderr="")
+      return await super().exec(command, timeout_sec=timeout_sec)
+
+  payloads = [
+      (
+          'DELIVERABLE_REPORT:{"items":[{"path":"%s","exists":"false",'
+          '"size_bytes":12,"valid_format":"false"}]}' % expected
+      ),
+      (
+          'DELIVERABLE_REPORT:{"items":[{"path":"%s","exists":false,'
+          '"size_bytes":0,"valid_format":false}]}\n'
+          '{"items":[{"path":"%s","exists":true,"size_bytes":12,'
+          '"valid_format":true}]}' % (expected, expected)
+      ),
+  ]
+  for payload in payloads:
+    session = BadValidatorSession(tmp_path, instruction, payload)
+    client = FakeOpenAIClient([
+        {"content": "Finished output/report.csv."},
+        {"content": "PASS"},
+    ])
+    cfg = harness.HarnessConfig(
+        model_api="google-cloud/gemini-4-neon",
+        model_name="gemini-4-neon",
+        enable_survey=False,
+        enable_deliverable_check=True,
+        enable_verifier=True,
+        max_deliverable_nudges=0,
+        max_verify_rounds=1,
+    )
+    agent = harness.EngineeringHarness(session, config=cfg, client=client)
+    await agent.run()
+    assert agent.telemetry.verify_passed is not True
+    assert agent.telemetry.termination_reason != "verified_pass"
+    assert agent.telemetry.termination_reason != "completed"
+
+  # Mapping residual uses the real checker, not a scripted payload.
+  report_csv.unlink()
+  leftover = tmp_path / "output" / "c"
+  leftover.mkdir()
+  (leftover / "report.csv").write_text("id,value\nA1,12\n", encoding="utf-8")
+  other = tmp_path / "output" / "b"
+  other.mkdir()
+  dual_instruction = "Save output/report.csv and output/b/report.csv."
+  session = LocalFakeSession(tmp_path, dual_instruction)
+  client = FakeOpenAIClient([
+      {"content": "Finished the reports."},
+      {"content": "PASS"},
+  ])
+  cfg = harness.HarnessConfig(
+      model_api="google-cloud/gemini-4-neon",
+      model_name="gemini-4-neon",
+      enable_survey=False,
+      enable_deliverable_check=True,
+      enable_verifier=True,
+      max_deliverable_nudges=0,
+      max_verify_rounds=1,
+  )
+  agent = harness.EngineeringHarness(session, config=cfg, client=client)
+  await agent.run()
+  assert agent.telemetry.verify_passed is not True
+  assert agent.telemetry.termination_reason != "verified_pass"
+  assert agent.telemetry.termination_reason != "completed"

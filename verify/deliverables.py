@@ -37,22 +37,37 @@ DELIVERABLE_EXTS = (
 )
 
 # Context clues that precede an output/deliverable path in a sentence or line.
+# Bare "output" is intentionally excluded: phrases such as "network output
+# schema" are input descriptions, not deliverable declarations.
 _OUTPUT_CONTEXT_RE = re.compile(
-    r"(?:output|deliverable|submission|save(?:d)?\s+(?:to|as|at)|write\s+(?:to|at)"
-    r"|create|produce|generate|submit|return|store\s+(?:at|in)|final\s+file"
-    r"|named|called|at\s+path|file\s+path)",
+    r"(?:output/|outputs/|deliverable|submission|save(?:d)?\s+(?:it\s+)?(?:to|as|at)"
+    r"|write\s+(?:to|at)|create|produce|generate|submit|return|store\s+(?:at|in)"
+    r"|final\s+file|named|called|at\s+path|file\s+path)",
     re.I,
 )
 
 # Matches explicit paths like /app/output/solution.py, output/report.docx,
-# or quoted/backticked filenames with an engineering extension.
+# quoted/backticked filenames, and bare deliverable names such as
+# Municipal_Witness_Test_Package.docx.
 _PATH_TOKEN_RE = re.compile(
     r"(?:\x60([^\x60\n]+\.(?:" + DELIVERABLE_EXTS + r"))\x60"
     r'|\"([^\"\n]+\.(?:' + DELIVERABLE_EXTS + r'))\"'
     r"|'([^'\n]+\.(?:" + DELIVERABLE_EXTS + r"))'"
-    r"|((?:/[A-Za-z0-9._-]+|(?:\./)?[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+)\.(?:"
+    r"|((?:/?[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+\.(?:"
     + DELIVERABLE_EXTS
     + r")))",
+    re.I,
+)
+
+_OPTIONAL_HINT_RE = re.compile(
+    r"\b(?:optional|absence of (?:the |this )?file is not a gate|"
+    r"not a gate failure|may write)\b",
+    re.I,
+)
+
+_INPUT_LINE_RE = re.compile(
+    r"\b(?:inputs?|provided|authoritative|example|template|read the|"
+    r"located in|see also)\b",
     re.I,
 )
 
@@ -110,7 +125,6 @@ def extract_deliverable_paths(
     stripped = line.strip()
     if not stripped:
       continue
-    has_output_ctx = bool(_OUTPUT_CONTEXT_RE.search(stripped))
     for match in _PATH_TOKEN_RE.finditer(stripped):
       raw = next((g for g in match.groups() if g), "").strip()
       if not raw or "://" in raw or raw.startswith("http"):
@@ -119,9 +133,27 @@ def extract_deliverable_paths(
         continue
       base_lower = posixpath.basename(raw).lower()
       is_explicit_out_dir = _is_explicit_output_path(raw)
+      window_start = max(0, match.start() - 120)
+      window = stripped[window_start : match.end() + 80]
+      has_output_ctx = bool(_OUTPUT_CONTEXT_RE.search(window))
       if not is_explicit_out_dir and base_lower in _NON_DELIVERABLE_BASENAMES:
         continue
+      if "template" in raw.lower() or "/templates/" in raw.lower() or raw.lower().startswith("templates/"):
+        continue
+      nearby = window
+      lines = instruction.splitlines()
+      line_idx = next((i for i, ln in enumerate(lines) if ln.strip() == stripped), -1)
+      if line_idx >= 0:
+        nearby = "\n".join(lines[max(0, line_idx - 1) : line_idx + 3])
+      if _OPTIONAL_HINT_RE.search(window) or _OPTIONAL_HINT_RE.search(nearby):
+        continue
       if not is_explicit_out_dir and not has_output_ctx:
+        continue
+      if (
+          not is_explicit_out_dir
+          and _INPUT_LINE_RE.search(window)
+          and not _OUTPUT_CONTEXT_RE.search(window)
+      ):
         continue
       if not is_explicit_out_dir:
         start = max(0, match.start() - 45)
@@ -168,9 +200,80 @@ def extract_deliverable_paths(
         if len(parts) == 1 and parts[0].lower() in nested_out_basenames:
           continue
       filtered.append(p)
-    return filtered
+    found = filtered
+
+  # Files that the brief places inside submission.zip are checked after the
+  # archive is reopened. Do not also require a loose copy beside the ZIP.
+  if any(posixpath.basename(p).lower() == "submission.zip" for p in found):
+    found = [
+        p for p in found
+        if posixpath.basename(p).lower() == "submission.zip"
+        or _is_explicit_output_path(p)
+    ]
 
   return found
+
+
+def extract_package_member_names(instruction: str) -> list[str]:
+  """Return required basenames that must appear inside a submission ZIP.
+
+  submission.zip itself is excluded. Optional side files and obvious inputs
+  are left out so a missing diagnostic log does not fail the package.
+  """
+  if not instruction:
+    return []
+  names: list[str] = []
+  seen: set[str] = set()
+  for raw in extract_deliverable_paths(instruction, workdir="/"):
+    base = posixpath.basename(raw)
+    low = base.lower()
+    if low in ("submission.zip",) or low in _NON_DELIVERABLE_BASENAMES:
+      continue
+    if low not in seen:
+      seen.add(low)
+      names.append(base)
+  # Bare "named Foo.docx" declarations that the path extractor may still miss
+  # when the sentence has no directory prefix.
+  for match in re.finditer(
+      r"\bnamed\s+([A-Za-z0-9._-]+\.(?:" + DELIVERABLE_EXTS + r"))\b",
+      instruction,
+      re.I,
+  ):
+    base = match.group(1)
+    low = base.lower()
+    if low not in seen and low not in _NON_DELIVERABLE_BASENAMES:
+      seen.add(low)
+      names.append(base)
+
+  # When the graded artifact is a ZIP, collect the package file list from the
+  # deliverable section even if those names are not written as output/ paths.
+  if re.search(r"submission\.zip", instruction, re.I):
+    in_deliver = False
+    for line in instruction.splitlines():
+      low_line = line.lower()
+      if re.search(r"what (?:you must |to )?deliver|deliverable format|must deliver", low_line):
+        in_deliver = True
+      elif in_deliver and line.startswith("## "):
+        in_deliver = False
+      if not in_deliver and "submission.zip" not in low_line and "containing" not in low_line:
+        continue
+      if _OPTIONAL_HINT_RE.search(line):
+        continue
+      for match in _PATH_TOKEN_RE.finditer(line):
+        raw = next((g for g in match.groups() if g), "").strip()
+        base = posixpath.basename(raw)
+        low = base.lower()
+        if (
+            not base
+            or low == "submission.zip"
+            or low in _NON_DELIVERABLE_BASENAMES
+            or "template" in raw.lower()
+        ):
+          continue
+        if low not in seen:
+          seen.add(low)
+          names.append(base)
+  return names
 
 
 @dataclass
@@ -208,8 +311,19 @@ class DeliverableReport:
 
   @property
   def all_passed(self) -> bool:
+    # Fail closed: an unchecked or empty report is not a pass when the
+    # contract named deliverables, and every expected path must have a
+    # matching successful item.
+    if not self.checked:
+      return False
+    if self.expected:
+      by_path = {i.path: i for i in self.items}
+      for path in self.expected:
+        item = by_path.get(path)
+        if item is None or not item.exists or not item.valid_format:
+          return False
     if not self.items:
-      return True
+      return not self.expected
     return all(i.exists and i.valid_format for i in self.items)
 
   def format_issues(self) -> str:
@@ -251,9 +365,24 @@ import xml.etree.ElementTree as ET
 
 paths = json.loads(sys.argv[1])
 workdir = sys.argv[2]
+required_members = json.loads(sys.argv[3]) if len(sys.argv) > 3 else []
+instruction = sys.argv[4] if len(sys.argv) > 4 else ''
 
 EXCEL_ERRORS = ('#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#NUM!', '#N/A', '#NULL!')
-PLACEHOLDER_RE = re.compile(r'\b(?:TODO|TBD|FIXME|PLACEHOLDER)\b|\[INSERT\b', re.I)
+PLACEHOLDER_RE = re.compile(
+    r'\b(?:TODO|TBD|FIXME|PLACEHOLDER|to be determined|to be decided)\b|\[INSERT\b',
+    re.I,
+)
+SPATIAL_STUB_TYPES = {
+    'IFCPROJECT', 'IFCSITE', 'IFCBUILDING', 'IFCBUILDINGSTOREY',
+    'IFCRELAGGREGATES', 'IFCRELCONTAINEDINSPATIALSTRUCTURE',
+    'IFCGEOMETRICREPRESENTATIONCONTEXT', 'IFCGEOMETRICREPRESENTATIONSUBCONTEXT',
+    'IFCAXIS2PLACEMENT3D', 'IFCCARTESIANPOINT', 'IFCDIRECTION',
+    'IFCUNITASSIGNMENT', 'IFCSIUNIT', 'IFCDIMENSIONALEXPONENTS',
+    'IFCMEASUREWITHUNIT', 'IFCCONVERSIONBASEDUNIT', 'IFCOWNERHISTORY',
+    'IFCPERSON', 'IFCORGANIZATION', 'IFCPERSONANDORGANIZATION',
+    'IFCAPPLICATION', 'IFCLOCALPLACEMENT',
+}
 
 def _extract_docx_text_len(raw):
     try:
@@ -269,6 +398,8 @@ def _extract_docx_text_len(raw):
             m = PLACEHOLDER_RE.search(full)
             if m:
                 return -1, f'docx contains unresolved placeholder {m.group(0)!r}'
+            if len(full) < 8:
+                return -1, 'docx has no substantive text'
             return len(full), ''
     except Exception as exc:
         return -1, f'invalid docx: {exc}'
@@ -312,6 +443,20 @@ def check_docx_bytes(raw, name):
             f'it with a short summary'
         ), ''
     return '', f'valid .docx ({tlen} chars)'
+
+def _is_dummy_data_row(vals):
+    meaningful = []
+    for raw in vals:
+        s = str(raw).strip()
+        if s == '' or s.upper() in ('N', 'NA', 'N/A', 'NONE', 'NULL'):
+            continue
+        try:
+            if float(s) == 0.0:
+                continue
+        except ValueError:
+            pass
+        meaningful.append(s)
+    return len(meaningful) == 0
 
 def scan_xlsx_bytes(data, label='workbook'):
     errs = []
@@ -381,6 +526,7 @@ def scan_xlsx_bytes(data, label='workbook'):
                 sroot = ET.fromstring(raw_xml)
                 non_empty_rows = 0
                 max_row_text = 0
+                collected_rows = []
                 for row_el in sroot.iter():
                     if not (row_el.tag.endswith('}row') or row_el.tag == 'row'):
                         continue
@@ -416,6 +562,7 @@ def scan_xlsx_bytes(data, label='workbook'):
                                 placeholders.append(f'{sname}:{m.group(0)!r}')
                     if row_vals:
                         non_empty_rows += 1
+                        collected_rows.append(row_vals)
                         rlen = len(' '.join(row_vals))
                         if rlen > max_row_text:
                             max_row_text = rlen
@@ -423,6 +570,8 @@ def scan_xlsx_bytes(data, label='workbook'):
                     empty_sheets.append(sname)
                 elif non_empty_rows == 1 and max_row_text < 120:
                     header_only_sheets.append(sname)
+                elif collected_rows and all(_is_dummy_data_row(r) for r in collected_rows[1:]):
+                    header_only_sheets.append(sname + ' (dummy data rows only)')
                 else:
                     total_data_rows += max(0, non_empty_rows - 1)
             except Exception as exc:
@@ -476,23 +625,129 @@ def check_pdf_bytes(raw, label='document.pdf'):
     except Exception as exc:
         return f'{label}: corrupt PDF structure ({exc})', ''
 
+def _split_step_args(argstr):
+    args = []
+    buf = []
+    depth = 0
+    in_str = False
+    i = 0
+    while i < len(argstr):
+        ch = argstr[i]
+        if in_str:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < len(argstr) and argstr[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                in_str = False
+            i += 1
+            continue
+        if ch == "'":
+            in_str = True
+            buf.append(ch)
+        elif ch == '(':
+            depth += 1
+            buf.append(ch)
+        elif ch == ')':
+            depth -= 1
+            buf.append(ch)
+        elif ch == ',' and depth == 0:
+            args.append(''.join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    if buf or argstr.endswith(','):
+        args.append(''.join(buf).strip())
+    return args
+
+def check_ifc_step_text(txt, label='model.ifc'):
+    if 'ISO-10303-21' not in txt[:512]:
+        return f'{label}: missing ISO-10303-21 STEP header', ''
+    if 'DATA;' not in txt:
+        return f'{label}: IFC is unreadable (missing DATA section)', ''
+    if 'END-ISO-10303-21' not in txt:
+        return f'{label}: IFC is unreadable (missing END-ISO-10303-21)', ''
+    if re.search(r'##\d+\s*=', txt):
+        return f'{label}: IFC is unreadable (nested ## entity declaration)', ''
+    defined = set(int(n) for n in re.findall(r'(?m)^#(\d+)\s*=', txt))
+    if not defined:
+        return f'{label}: IFC is unreadable (no STEP entities)', ''
+    refs = set(int(n) for n in re.findall(r'#(\d+)', txt))
+    missing = sorted(refs - defined)
+    if missing:
+        shown = ', '.join(f'#{n}' for n in missing[:8])
+        return f'{label}: IFC is unreadable ({len(missing)} undefined reference(s): {shown})', ''
+    types = {}
+    placements = []
+    content_products = 0
+    for m in re.finditer(r'(?m)^#(\d+)\s*=\s*([A-Z0-9_]+)\s*\((.*)\)\s*;\s*$', txt):
+        eid = int(m.group(1))
+        typ = m.group(2).upper()
+        types[eid] = typ
+        args = _split_step_args(m.group(3))
+        if typ == 'IFCAXIS2PLACEMENT3D' and len(args) >= 3:
+            placements.append((eid, args[1], args[2]))
+        if typ not in SPATIAL_STUB_TYPES and (
+            typ.startswith('IFC') and not typ.startswith('IFCREL')
+        ):
+            # Count authored products/elements, not the empty spatial scaffold.
+            if typ not in ('IFCPROPERTYSET', 'IFCPROPERTYSINGLEVALUE', 'IFCPROPERTYLISTVALUE'):
+                content_products += 1
+    for eid, axis, ref in placements:
+        for role, raw in (('Axis', axis), ('RefDirection', ref)):
+            if raw in ('$', '*', ''):
+                continue
+            rm = re.fullmatch(r'#(\d+)', raw)
+            if not rm:
+                continue
+            rid = int(rm.group(1))
+            rtyp = types.get(rid, '')
+            if rtyp and rtyp != 'IFCDIRECTION':
+                return (
+                    f'{label}: IFC is unreadable (IfcAxis2Placement3D #{eid} {role} '
+                    f'references {rtyp} #{rid}, expected IfcDirection)'
+                ), ''
+    if content_products == 0:
+        return f'{label}: IFC model is an empty spatial stub with no authored elements', ''
+    return '', f'readable IFC STEP ({len(defined)} entities, {content_products} authored objects)'
+
 def check_ifc_path(path):
     with open(path, 'r', encoding='utf-8', errors='replace') as fh:
-        head = fh.read(512)
-    if 'ISO-10303-21' not in head:
-        return 'missing ISO-10303-21 STEP header', ''
+        txt = fh.read()
+    err, detail = check_ifc_step_text(txt, os.path.basename(path))
+    if err:
+        return err, ''
     try:
         import ifcopenshell
         model = ifcopenshell.open(path)
-        elems = model.by_type('IfcElement')
-        if len(elems) == 0:
-            return 'IFC model contains 0 IfcElement entities (empty spatial stub)', ''
+        elems = list(model.by_type('IfcElement'))
+        buildings = list(model.by_type('IfcBuilding'))
+        represented = 0
+        for obj in elems + buildings:
+            if getattr(obj, 'Representation', None) is not None:
+                represented += 1
+        if represented == 0 and len(elems) == 0:
+            return 'IFC model contains no represented elements or buildings (empty spatial stub)', ''
         pts = model.by_type('IfcCartesianPoint')
         for pt in pts[:5000]:
             coords = getattr(pt, 'Coordinates', ()) or ()
             for c in coords:
                 if not isinstance(c, (int, float)) or not math.isfinite(c) or abs(c) > 1e9:
                     return f'IFC contains invalid/extreme coordinate {c!r}', ''
+        bad_place = []
+        for pl in model.by_type('IfcAxis2Placement3D'):
+            axis = getattr(pl, 'Axis', None)
+            ref = getattr(pl, 'RefDirection', None)
+            if axis is not None and not axis.is_a('IfcDirection'):
+                bad_place.append(f'#{pl.id()} Axis is {axis.is_a()}')
+            if ref is not None and not ref.is_a('IfcDirection'):
+                bad_place.append(f'#{pl.id()} RefDirection is {ref.is_a()}')
+            if len(bad_place) >= 3:
+                break
+        if bad_place:
+            return 'IFC placement schema error: ' + '; '.join(bad_place), ''
         bad_reps = []
         rep_elems = []
         for el in elems[:200]:
@@ -522,7 +777,9 @@ def check_ifc_path(path):
                 pass
         return '', f'valid {model.schema} IFC ({len(list(model))} entities, {len(elems)} IfcElement)'
     except ImportError:
-        return '', 'valid IFC STEP header'
+        # Parser missing: keep the STEP readability result. Do not upgrade a
+        # header-only file to a valid product; check_ifc_step_text already ran.
+        return '', detail + '; ifcopenshell unavailable, STEP readability only'
     except Exception as exc:
         return f'ifcopenshell failed to parse IFC: {exc}', ''
 
@@ -542,17 +799,25 @@ def check_zip_members(zf):
             if other != n and other.endswith('/' + n):
                 return f'duplicate nested zip paths: {n!r} and {other!r}', ''
 
-    warnings = []
+    present = {os.path.basename(i.filename).lower() for i in infos}
+    missing_members = [
+        name for name in required_members
+        if os.path.basename(name).lower() not in present
+    ]
+    if missing_members:
+        return 'zip is missing required file(s): ' + ', '.join(missing_members[:8]), ''
+
+    errors = []
     seen_hashes = {}
     xlsx_summaries = []
     for info in infos:
         ext = os.path.splitext(info.filename)[1].lower()
         raw = zf.read(info.filename)
-        if ext in ('.xlsx', '.dxf', '.ifc', '.pdf') and len(raw) >= 256:
+        if ext in ('.xlsx', '.dxf', '.ifc', '.pdf', '.docx', '.md', '.csv', '.json') and len(raw) >= 64:
             h = hashlib.sha256(raw).hexdigest()
             prev = seen_hashes.get((ext, h))
             if prev is not None and os.path.basename(prev).lower() != os.path.basename(info.filename).lower():
-                warnings.append(
+                errors.append(
                     f'identical duplicate {ext} files in zip ({prev} == {info.filename}); '
                     f'each deliverable must be computed for its own system/case'
                 )
@@ -564,50 +829,164 @@ def check_zip_members(zf):
                 txt = raw.decode('utf-8')
                 json.loads(txt, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f'non-finite JSON constant {c}')))
             except Exception as exc:
-                return f'invalid JSON member {info.filename}: {exc}', ''
+                errors.append(f'invalid JSON member {info.filename}: {exc}')
+                continue
         elif ext == '.xlsx':
             err, xdet = scan_xlsx_bytes(raw, info.filename)
             if err:
-                return f'{info.filename}: {err}', ''
+                errors.append(f'{info.filename}: {err}')
+                continue
             xlsx_summaries.append(f'{os.path.basename(info.filename)}[{xdet}]')
         elif ext == '.docx':
             err, _ = check_docx_bytes(raw, info.filename)
             if err:
-                return f'{info.filename}: {err}', ''
+                errors.append(f'{info.filename}: {err}')
+                continue
         elif ext == '.pdf':
             err, _ = check_pdf_bytes(raw, info.filename)
             if err:
-                return err, ''
+                errors.append(err)
+                continue
         elif ext == '.dxf':
             err, _ = check_dxf_bytes(raw, info.filename)
             if err:
-                return err, ''
+                errors.append(err)
+                continue
         elif ext == '.csv':
             rows = [r for r in csv.reader(io.StringIO(raw.decode('utf-8', errors='replace'))) if any(c.strip() for c in r)]
             if len(rows) < 2:
-                return f'{info.filename}: CSV has fewer than 2 non-empty rows (header-only or empty)', ''
+                errors.append(f'{info.filename}: CSV has fewer than 2 non-empty rows (header-only or empty)')
+                continue
         elif ext == '.ifc':
-            head = raw[:256].decode('utf-8', errors='replace')
-            if 'ISO-10303-21' not in head:
-                return f'{info.filename}: missing ISO-10303-21 header', ''
+            tmp = os.path.join('/tmp', 'ple_zip_' + hashlib.sha256(info.filename.encode()).hexdigest()[:12] + '.ifc')
+            try:
+                with open(tmp, 'wb') as fh:
+                    fh.write(raw)
+                err, _ = check_ifc_path(tmp)
+            finally:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            if err:
+                errors.append(f'{info.filename}: {err}')
+                continue
         if ext in ('.json', '.csv', '.md', '.txt') and len(raw) <= 524288:
             txt = raw.decode('utf-8', errors='replace')
             m = PLACEHOLDER_RE.search(txt)
             if m:
-                warnings.append(f'{info.filename} contains placeholder {m.group(0)!r}')
-    if warnings:
-        return '; '.join(warnings[:3]), ''
+                errors.append(f'{info.filename} contains unresolved placeholder {m.group(0)!r}')
+    if errors:
+        return '; '.join(errors[:6]), ''
     extra = f'; {", ".join(xlsx_summaries[:4])}' if xlsx_summaries else ''
     return '', f'valid .zip archive ({len(infos)} non-empty files verified{extra})'
 
+def _run_ifc_script(path):
+    import subprocess, tempfile
+    out_dir = tempfile.mkdtemp(prefix='ple_ifc_')
+    out_ifc = os.path.join(out_dir, 'model.ifc')
+    try:
+        proc = subprocess.run(
+            [sys.executable, path, out_ifc],
+            cwd=os.path.dirname(path) or '.',
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except Exception as exc:
+        return f'IFC script failed to run: {exc}', ''
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or '').strip().splitlines()
+        tail = err[-1] if err else f'exit {proc.returncode}'
+        return f'IFC script exited {proc.returncode}: {tail}', ''
+    produced = out_ifc if os.path.exists(out_ifc) else ''
+    if not produced:
+        # Some scripts ignore argv and write a default relative path.
+        for cand in (
+            os.path.join(os.path.dirname(path), 'model.ifc'),
+            os.path.join(os.path.dirname(path), 'output', 'model.ifc'),
+            os.path.join(workdir, 'output', 'model.ifc'),
+        ):
+            if os.path.exists(cand):
+                produced = cand
+                break
+    if not produced:
+        return 'IFC script ran but wrote no model.ifc', ''
+    err, detail = check_ifc_path(produced)
+    if err:
+        return f'IFC script output failed check: {err}', ''
+    return '', detail
+
+_ALIAS_SKIP_DIRS = {
+    '.git', '__pycache__', '.venv', 'node_modules',
+    'input', 'inputs', 'template', 'templates', '.apps_data',
+}
+
+def _is_alias_root(path):
+    parts = [p.lower() for p in os.path.normpath(path).split(os.sep) if p]
+    if any(p in _ALIAS_SKIP_DIRS for p in parts):
+        return False
+    return any(p in ('output', 'outputs', 'submission') for p in parts)
+
+def _norm_actual(path):
+    try:
+        return os.path.abspath(path)
+    except Exception:
+        return path
+
+def _find_by_basename(basename, claimed):
+    # Alias search is limited to output/submission trees. An input or
+    # template with the same basename must not satisfy a missing output.
+    # A file already claimed by another expected path cannot be reused.
+    if not workdir or not os.path.isdir(workdir):
+        return ''
+    want = basename.lower()
+    matches = []
+    for sub in ('output', 'outputs', 'submission'):
+        base = os.path.join(workdir, sub)
+        if not os.path.isdir(base):
+            continue
+        for root, dirs, files in os.walk(base):
+            dirs[:] = [d for d in dirs if d.lower() not in _ALIAS_SKIP_DIRS and not d.startswith('.')]
+            if not _is_alias_root(root):
+                continue
+            for fn in files:
+                if fn.lower() == want:
+                    full = _norm_actual(os.path.join(root, fn))
+                    if full not in claimed:
+                        matches.append(full)
+    if len(matches) == 1:
+        return matches[0]
+    return ''
+
+CLAIMED_ACTUALS = set()
+EXPECTED_BASENAME_COUNTS = {}
+for _expected in paths:
+    _bn = os.path.basename(_expected).lower()
+    EXPECTED_BASENAME_COUNTS[_bn] = EXPECTED_BASENAME_COUNTS.get(_bn, 0) + 1
+    if os.path.isfile(_expected):
+        CLAIMED_ACTUALS.add(_norm_actual(_expected))
+
 def check_one(path):
+    requested = path
     if not os.path.exists(path):
-        return {'path': path, 'exists': False, 'size_bytes': 0, 'valid_format': False, 'detail': '', 'error': 'file does not exist'}
+        # Multiple required products with the same basename must each exist
+        # at their own path. One leftover file cannot stand in for both.
+        found = ''
+        if EXPECTED_BASENAME_COUNTS.get(os.path.basename(path).lower(), 0) <= 1:
+            found = _find_by_basename(os.path.basename(path), CLAIMED_ACTUALS)
+        if found:
+            path = found
+            CLAIMED_ACTUALS.add(_norm_actual(found))
+        else:
+            return {'path': requested, 'exists': False, 'size_bytes': 0, 'valid_format': False, 'detail': '', 'error': 'file does not exist'}
+    else:
+        CLAIMED_ACTUALS.add(_norm_actual(path))
     if os.path.isdir(path):
-        return {'path': path, 'exists': True, 'size_bytes': 0, 'valid_format': False, 'detail': '', 'error': 'path is a directory, expected file'}
+        return {'path': requested, 'exists': True, 'size_bytes': 0, 'valid_format': False, 'detail': '', 'error': 'path is a directory, expected file'}
     size = os.path.getsize(path)
     if size <= 0:
-        return {'path': path, 'exists': True, 'size_bytes': 0, 'valid_format': False, 'detail': '', 'error': 'file is empty (0 bytes)'}
+        return {'path': requested, 'exists': True, 'size_bytes': 0, 'valid_format': False, 'detail': '', 'error': 'file is empty (0 bytes)'}
 
     ext = os.path.splitext(path)[1].lower()
     try:
@@ -615,34 +994,34 @@ def check_one(path):
             with zipfile.ZipFile(path, 'r') as zf:
                 bad = zf.testzip()
                 if bad is not None:
-                    return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': f'corrupt zip member: {bad}'}
+                    return {'path': requested, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': f'corrupt zip member: {bad}'}
                 err, detail = check_zip_members(zf)
                 if err:
-                    return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
+                    return {'path': requested, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
         elif ext == '.xlsx':
             with open(path, 'rb') as fh:
                 err, detail = scan_xlsx_bytes(fh.read(), os.path.basename(path))
             if err:
-                return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
+                return {'path': requested, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
         elif ext == '.docx':
             with open(path, 'rb') as fh:
                 err, detail = check_docx_bytes(fh.read(), path)
             if err:
-                return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
+                return {'path': requested, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
         elif ext == '.pdf':
             with open(path, 'rb') as fh:
                 err, detail = check_pdf_bytes(fh.read(), os.path.basename(path))
             if err:
-                return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
+                return {'path': requested, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
         elif ext == '.dxf':
             with open(path, 'rb') as fh:
                 err, detail = check_dxf_bytes(fh.read(), os.path.basename(path))
             if err:
-                return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
+                return {'path': requested, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
         elif ext == '.ifc':
             err, detail = check_ifc_path(path)
             if err:
-                return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
+                return {'path': requested, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
         elif ext == '.json':
             with open(path, 'r', encoding='utf-8') as fh:
                 txt = fh.read()
@@ -653,19 +1032,33 @@ def check_one(path):
                 src = fh.read()
             compile(src, path, 'exec')
             if 'NotImplementedError' in src:
-                return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': 'Python deliverable still contains NotImplementedError stub'}
+                return {'path': requested, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': 'Python deliverable still contains NotImplementedError stub'}
             detail = f'valid Python syntax ({len(src.splitlines())} lines)'
+            if 'ifcopenshell' in src or '.ifc' in src.lower() or 'ifc' in instruction.lower():
+                err, py_detail = _run_ifc_script(path)
+                if err:
+                    return {'path': requested, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': err}
+                detail = detail + '; ' + py_detail
+        elif ext in ('.md', '.txt'):
+            with open(path, 'r', encoding='utf-8', errors='replace') as fh:
+                txt = fh.read()
+            m = PLACEHOLDER_RE.search(txt)
+            if m:
+                return {'path': requested, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': f'document contains unresolved placeholder {m.group(0)!r}'}
+            if len(txt.strip()) < 40:
+                return {'path': requested, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': 'document has no substantive text'}
+            detail = f'non-empty text ({len(txt)} chars)'
         elif ext == '.csv':
             with open(path, 'r', encoding='utf-8', errors='replace', newline='') as fh:
                 rows = [r for r in csv.reader(fh) if any(c.strip() for c in r)]
             if len(rows) < 2:
-                return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': 'CSV has fewer than 2 non-empty rows (header-only or empty)'}
+                return {'path': requested, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': 'CSV has fewer than 2 non-empty rows (header-only or empty)'}
             detail = f'valid CSV ({len(rows)} rows)'
         else:
             detail = f'non-empty file ({size} B)'
-        return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': True, 'detail': detail, 'error': ''}
+        return {'path': requested, 'exists': True, 'size_bytes': size, 'valid_format': True, 'detail': detail, 'error': ''}
     except Exception as exc:
-        return {'path': path, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': str(exc)}
+        return {'path': requested, 'exists': True, 'size_bytes': size, 'valid_format': False, 'detail': '', 'error': str(exc)}
 
 items = [check_one(p) for p in paths]
 discovered = []
@@ -683,20 +1076,34 @@ for sub in ('output', 'submission', 'outputs'):
                         items.append(res)
                     checked_set.add(full)
 
-print(json.dumps({'items': items, 'discovered_outputs': discovered[:30]}))
+print('DELIVERABLE_REPORT:' + json.dumps({'items': items, 'discovered_outputs': discovered[:30]}))
 """.strip()
 
 
 async def verify_deliverables(
     session: Any,
     expected_paths: list[str],
-    timeout_sec: int = 30,
+    timeout_sec: int = 90,
+    instruction: str = "",
+    required_members: list[str] | None = None,
 ) -> DeliverableReport:
-  """Runs deterministic format & completeness verification inside the container."""
+  """Runs deterministic format & completeness verification inside the container.
+
+  ZIP archives are reopened after they are closed. The checker inspects member
+  bytes, not the worker's final summary.
+  """
+  members = list(required_members) if required_members is not None else (
+      extract_package_member_names(instruction) if instruction else []
+  )
+  instr = instruction or getattr(session, "instruction", "") or ""
+  if not members and instr:
+    members = extract_package_member_names(instr)
   cmd = (
       f"python3 -c {shlex.quote(_VERIFY_SCRIPT)}"
       f" {shlex.quote(json.dumps(expected_paths))}"
       f" {shlex.quote(session.workdir)}"
+      f" {shlex.quote(json.dumps(members))}"
+      f" {shlex.quote(instr)}"
   )
   try:
     result = await session.exec(cmd, timeout_sec=timeout_sec)
@@ -714,53 +1121,135 @@ async def verify_deliverables(
         checked=False,
     )
 
-  if isinstance(result, dict):
-    exit_code = int(result.get("exit_code", 1))
-    stdout = str(
-        result.get("output") if "output" in result else result.get("stdout", "")
-    ).strip()
-  else:
-    exit_code = int(getattr(result, "exit_code", 1))
-    stdout = str(
-        getattr(result, "output", None) or getattr(result, "stdout", "")
-    ).strip()
-  if exit_code != 0 or not stdout:
-    return DeliverableReport(
-        expected=list(expected_paths),
-        items=[
-            DeliverableCheckItem(
-                path=p,
-                exists=False,
-                error=f"validator returned exit={exit_code}",
-            )
-            for p in expected_paths
-        ],
-        checked=False,
-    )
+  stdout, stderr, exit_code = _split_exec_streams(result)
+  if exit_code != 0 or not (stdout or stderr):
+    return _unchecked_report(expected_paths, f"validator returned exit={exit_code}")
 
-  try:
-    payload = json.loads(stdout.splitlines()[-1])
-  except (ValueError, IndexError):
-    return DeliverableReport(
-        expected=list(expected_paths),
-        items=[],
-        checked=False,
-    )
+  payload = _parse_validator_payload(stdout, stderr)
+  if payload is None:
+    return _unchecked_report(expected_paths, "validator output was not a deliverable report")
 
-  items = [
-      DeliverableCheckItem(
-          path=row["path"],
-          exists=bool(row.get("exists")),
-          size_bytes=int(row.get("size_bytes", 0)),
-          valid_format=bool(row.get("valid_format")),
-          detail=str(row.get("detail", "")),
-          error=str(row.get("error", "")),
+  raw_items = payload.get("items")
+  if not isinstance(raw_items, list):
+    return _unchecked_report(expected_paths, "validator report missing items list")
+
+  items: list[DeliverableCheckItem] = []
+  for row in raw_items:
+    if not isinstance(row, dict) or "path" not in row:
+      return _unchecked_report(expected_paths, "validator report item missing path")
+    if type(row.get("exists")) is not bool or type(row.get("valid_format")) is not bool:
+      return _unchecked_report(
+          expected_paths,
+          "validator report exists/valid_format must be JSON booleans",
       )
-      for row in payload.get("items", [])
-  ]
+    size_raw = row.get("size_bytes", 0)
+    if type(size_raw) is not int:
+      return _unchecked_report(expected_paths, "validator report size_bytes must be an integer")
+    items.append(
+        DeliverableCheckItem(
+            path=str(row["path"]),
+            exists=row["exists"],
+            size_bytes=size_raw,
+            valid_format=row["valid_format"],
+            detail=str(row.get("detail", "")),
+            error=str(row.get("error", "")),
+        )
+    )
+
+  reported = {item.path for item in items}
+  missing_expected = [p for p in expected_paths if p not in reported]
+  if missing_expected:
+    return _unchecked_report(
+        expected_paths,
+        "validator report omitted expected path(s): " + ", ".join(missing_expected[:6]),
+    )
+
+  discovered = payload.get("discovered_outputs", [])
+  if not isinstance(discovered, list):
+    discovered = []
   return DeliverableReport(
       expected=list(expected_paths),
       items=items,
-      discovered_outputs=list(payload.get("discovered_outputs", [])),
+      discovered_outputs=[str(x) for x in discovered],
       checked=True,
   )
+
+
+def _unchecked_report(expected_paths: list[str], error: str) -> DeliverableReport:
+  return DeliverableReport(
+      expected=list(expected_paths),
+      items=[
+          DeliverableCheckItem(path=p, exists=False, error=error)
+          for p in expected_paths
+      ],
+      checked=False,
+  )
+
+
+def _split_exec_streams(result: Any) -> tuple[str, str, int]:
+  if isinstance(result, dict):
+    exit_code = int(result.get("exit_code", 1))
+    stdout = str(result.get("stdout") or "")
+    stderr = str(result.get("stderr") or "")
+    combined = str(result.get("output") or "")
+    if not stdout and combined:
+      stdout = combined
+    return stdout.strip(), stderr.strip(), exit_code
+  exit_code = int(getattr(result, "exit_code", 1))
+  stdout = str(getattr(result, "stdout", "") or "")
+  stderr = str(getattr(result, "stderr", "") or "")
+  combined = str(getattr(result, "output", "") or "")
+  if not stdout and combined:
+    stdout = combined
+  return stdout.strip(), stderr.strip(), exit_code
+
+
+def _parse_marked_line(text: str) -> dict[str, Any] | None:
+  if not text.startswith("DELIVERABLE_REPORT:"):
+    return None
+  raw = text[len("DELIVERABLE_REPORT:") :].strip()
+  try:
+    payload = json.loads(raw)
+  except ValueError:
+    return None
+  if isinstance(payload, dict) and isinstance(payload.get("items"), list):
+    return payload
+  return None
+
+
+def _parse_unmarked_line(text: str) -> dict[str, Any] | None:
+  if not text.startswith("{"):
+    return None
+  try:
+    payload = json.loads(text)
+  except ValueError:
+    return None
+  if isinstance(payload, dict) and isinstance(payload.get("items"), list):
+    return payload
+  return None
+
+
+def _parse_validator_payload(stdout: str, stderr: str) -> dict[str, Any] | None:
+  # A marked report wins. Later unmarked JSON must not override it.
+  # A broken or conflicting marker is rejected instead of falling back.
+  marked: list[dict[str, Any] | None] = []
+  for blob in (stdout, stderr):
+    for line in (blob or "").splitlines():
+      text = line.strip()
+      if text.startswith("DELIVERABLE_REPORT:"):
+        marked.append(_parse_marked_line(text))
+  if marked:
+    if any(item is None for item in marked):
+      return None
+    first = marked[0]
+    if any(item != first for item in marked[1:]):
+      return None
+    return first
+
+  # Legacy unmarked JSON is accepted only when no marker is present.
+  for blob in (stdout, stderr):
+    for line in reversed((blob or "").splitlines()):
+      payload = _parse_unmarked_line(line.strip())
+      if payload is not None:
+        return payload
+  return None
