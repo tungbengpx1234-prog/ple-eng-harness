@@ -1353,3 +1353,332 @@ async def test_worker_loop_rejects_residual_schema_marker_and_alias_cases(tmp_pa
   assert agent.telemetry.verify_passed is not True
   assert agent.telemetry.termination_reason != "verified_pass"
   assert agent.telemetry.termination_reason != "completed"
+
+
+# ---------------------------------------------------------------------------
+# 8. Claude Mock Call-Path Regressions (Issue #14 P1 #1, P1 #2, P1 #3)
+# ---------------------------------------------------------------------------
+
+
+def _make_mock_session(workdir="/app"):
+  class _MockSession:
+    def __init__(self):
+      self.instruction = "Test engineering task"
+      self.workdir = workdir
+      self.mcp_servers = []
+      self.final_message = ""
+      self.logs = []
+    def time_left(self):
+      return 3600.0
+    async def log(self, msg: str):
+      self.logs.append(msg)
+  return _MockSession()
+
+
+def _make_stream(chunks):
+  async def _gen():
+    for c in chunks:
+      yield c
+  return _gen()
+
+
+def _chunk(content=None, tool_calls=None, finish_reason=None, model_extra=None, direct_attrs=None, usage=None):
+  delta = types.SimpleNamespace(
+      content=content,
+      tool_calls=tool_calls,
+      model_extra=model_extra or {},
+  )
+  for k, v in (direct_attrs or {}).items():
+    setattr(delta, k, v)
+  choice = types.SimpleNamespace(delta=delta, finish_reason=finish_reason)
+  return types.SimpleNamespace(choices=[choice], usage=usage, error=None)
+
+
+def _tc_delta(index, cid=None, name=None, arguments=None):
+  return types.SimpleNamespace(
+      index=index,
+      id=cid,
+      function=types.SimpleNamespace(name=name, arguments=arguments, model_extra={}),
+      model_extra={},
+  )
+
+
+def _assert_no_orphaned_tool_results(messages):
+  declared = set()
+  seen_assistant = False
+  for m in messages:
+    role = m.get("role")
+    if role == "assistant":
+      seen_assistant = True
+      for tc in m.get("tool_calls") or []:
+        declared.add(tc["id"])
+    elif role == "tool":
+      assert seen_assistant, "tool message appeared before any assistant message"
+      tid = m.get("tool_call_id")
+      assert tid in declared, f"orphaned tool_call_id={tid!r} not declared by prior assistant"
+
+
+@pytest.mark.asyncio
+async def test_p1_1_context_400_retry_sends_compacted_notes_and_isolates_independent_contexts():
+  """P1 #1: retry after context-400 must send compacted history (with notes, without dropped turns)
+  while preserving independent summary/verifier contexts."""
+  captured_requests = []
+
+  class _FakeCompletions:
+    def __init__(self):
+      self.calls = 0
+    async def create(self, **kwargs):
+      self.calls += 1
+      # Snapshot messages sent on the wire
+      captured_requests.append(json.loads(json.dumps(kwargs["messages"])))
+      if self.calls == 1:
+        raise harness.StreamBadRequest("invalid_request_error: prompt is too long: maximum context length exceeded")
+      if self.calls == 2:
+        # Summary call from compact(force=True)
+        return _make_stream([_chunk(content="Summary notes: key dimensions and verified loads.", finish_reason="stop")])
+      # Retry call (calls == 3) or verifier call (calls == 4)
+      return _make_stream([_chunk(content="Final answer after retry.", finish_reason="stop")])
+
+  fake_client = types.SimpleNamespace(
+      chat=types.SimpleNamespace(completions=_FakeCompletions())
+  )
+  cfg = harness.HarnessConfig(
+      model_api="google-cloud/claude-opus-5-5",
+      model_name="claude-opus-5-5",
+  )
+  agent = harness.EngineeringHarness(_make_mock_session(), config=cfg, client=fake_client)
+
+  # Build a 14-message active history
+  agent.messages = [
+      {"role": "system", "content": "System prompt"},
+      {"role": "user", "content": "Initial task instruction"},
+  ]
+  for i in range(4):
+    agent.messages.append({
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [{"id": f"old_{i}", "type": "function", "function": {"name": "bash", "arguments": "{}"}}],
+    })
+    agent.messages.append({
+        "role": "tool",
+        "tool_call_id": f"old_{i}",
+        "content": f"OLD_TURN_MARKER_{i}",
+    })
+  agent.messages.append({
+      "role": "assistant",
+      "content": None,
+      "tool_calls": [
+          {"id": "recent_0", "type": "function", "function": {"name": "bash", "arguments": "{}"}},
+          {"id": "recent_1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+      ],
+  })
+  agent.messages.append({"role": "tool", "tool_call_id": "recent_0", "content": "RECENT_0"})
+  agent.messages.append({"role": "tool", "tool_call_id": "recent_1", "content": "RECENT_1"})
+  agent.messages.append({"role": "user", "content": "Proceed to final check."})
+  assert len(agent.messages) == 14
+
+  reply = await agent.complete(agent.messages, agent.tools)
+  assert reply.text == "Final answer after retry."
+  assert len(captured_requests) == 3
+
+  # Request 1 had all 14 original messages
+  assert len(captured_requests[0]) == 14
+  # Request 2 was the independent summary call (14 + SUMMARY_PROMPT = 15)
+  assert len(captured_requests[1]) == 15
+  # Request 3 (the retry) MUST contain compacted notes and MUST NOT contain dropped old turns
+  retry_msgs = captured_requests[2]
+  retry_blob = json.dumps(retry_msgs)
+  assert len(retry_msgs) < 14
+  assert "Compacted Engineering Notes" in retry_blob
+  assert "Summary notes: key dimensions and verified loads." in retry_blob
+  assert "OLD_TURN_MARKER_0" not in retry_blob
+  assert "OLD_TURN_MARKER_1" not in retry_blob
+  _assert_no_orphaned_tool_results(retry_msgs)
+
+  # Independent verifier context must NOT touch agent.messages
+  snapshot_active = list(agent.messages)
+  verifier_msgs = [
+      {"role": "system", "content": "Verifier system"},
+      {"role": "user", "content": "Audit deliverables"},
+  ]
+  v_reply = await agent.complete(verifier_msgs, harness.VERIFIER_TOOLS)
+  assert v_reply.text == "Final answer after retry."
+  assert agent.messages == snapshot_active
+
+
+@pytest.mark.asyncio
+async def test_p1_2_compact_preserves_parallel_four_tool_call_group():
+  """P1 #2: compact() must keep or drop an entire assistant + 4 parallel tool results group atomically."""
+  class _FakeCompletions:
+    async def create(self, **kwargs):
+      return _make_stream([_chunk(content="Compacted prior turns.", finish_reason="stop")])
+
+  fake_client = types.SimpleNamespace(
+      chat=types.SimpleNamespace(completions=_FakeCompletions())
+  )
+  cfg = harness.HarnessConfig(
+      model_api="google-cloud/claude-opus-5-5",
+      model_name="claude-opus-5-5",
+  )
+  agent = harness.EngineeringHarness(_make_mock_session(), config=cfg, client=fake_client)
+
+  # 14-message history ending with 1 assistant + 4 parallel tool results (p0..p3)
+  agent.messages = [
+      {"role": "system", "content": "System"},
+      {"role": "user", "content": "Task"},
+  ]
+  for i in range(3):
+    agent.messages.append({"role": "user", "content": f"old user {i}"})
+    agent.messages.append({"role": "assistant", "content": f"old assistant {i}"})
+  agent.messages.append({"role": "user", "content": "Run 4 checks in parallel"})
+  agent.messages.append({
+      "role": "assistant",
+      "content": None,
+      "tool_calls": [
+          {"id": f"p{i}", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+          for i in range(4)
+      ],
+  })
+  for i in range(4):
+    agent.messages.append({"role": "tool", "tool_call_id": f"p{i}", "content": f"result p{i}"})
+  assert len(agent.messages) == 14
+
+  ok = await agent.compact(force=True)
+  assert ok is True
+  roles = [m["role"] for m in agent.messages]
+  assert roles == ["system", "user", "user", "assistant", "tool", "tool", "tool", "tool"]
+  _assert_no_orphaned_tool_results(agent.messages)
+  assert [m["tool_call_id"] for m in agent.messages[-4:]] == ["p0", "p1", "p2", "p3"]
+  assert "Compacted prior turns." in agent.messages[2]["content"]
+  assert "old user 0" not in json.dumps(agent.messages)
+
+
+@pytest.mark.asyncio
+async def test_p1_3_signed_and_redacted_thinking_blocks_preserved_and_replayed():
+  """P1 #3: complete signed blocks, streamed signed fragments + redacted blocks preserve exact
+  ordering and bytes before tool-result turns; unsigned blocks, interrupted turns, and
+  reasoning_content/reasoning_details are never replayed as signed thinking_blocks."""
+  captured_requests = []
+
+  sig_complete = "sig_opaque_complete_001=="
+  sig_frag = "sig_opaque_fragment_final_002=="
+  redacted_bytes = "opaque_redacted_data_XYZ+/=="
+
+  class _FakeCompletions:
+    def __init__(self, mode):
+      self.mode = mode
+      self.calls = 0
+    async def create(self, **kwargs):
+      self.calls += 1
+      captured_requests.append(json.loads(json.dumps(kwargs["messages"])))
+      if self.calls == 1:
+        if self.mode == "complete_block":
+          return _make_stream([
+              _chunk(
+                  model_extra={
+                      "thinking_blocks": [
+                          {"type": "thinking", "thinking": "step-a", "signature": sig_complete}
+                      ],
+                      "reasoning_content": "should not become thinking_block",
+                      "reasoning_details": [{"text": "also must not become thinking_block"}],
+                  },
+                  tool_calls=[_tc_delta(0, cid="tc_1", name="bash", arguments='{"command":"ls"}')],
+                  finish_reason="tool_calls",
+              )
+          ])
+        if self.mode == "fragment_plus_redacted":
+          return _make_stream([
+              _chunk(model_extra={"thinking_blocks": [{"type": "thinking", "thinking": "frag1_"}]}),
+              _chunk(model_extra={"thinking_blocks": [{"type": "thinking", "thinking": "frag2", "signature": sig_frag}]}),
+              _chunk(model_extra={"thinking_blocks": [{"type": "redacted_thinking", "data": redacted_bytes}]}),
+              # Unsigned trailing block must be stripped on Reply.message()
+              _chunk(model_extra={"thinking_blocks": [{"type": "thinking", "thinking": "unsigned_incomplete"}]}),
+              _chunk(
+                  tool_calls=[_tc_delta(0, cid="tc_2", name="read_file", arguments='{"path":"a.txt"}')],
+                  finish_reason="tool_calls",
+              ),
+          ])
+      return _make_stream([_chunk(content="Done after tool result.", finish_reason="stop")])
+
+  cfg = harness.HarnessConfig(
+      model_api="google-cloud/claude-opus-5-5",
+      model_name="claude-opus-5-5",
+  )
+
+  # Fixture 1: single complete signed block + tool call + replay on next turn
+  captured_requests.clear()
+  agent1 = harness.EngineeringHarness(
+      _make_mock_session(),
+      config=cfg,
+      client=types.SimpleNamespace(chat=types.SimpleNamespace(completions=_FakeCompletions("complete_block"))),
+  )
+  agent1.messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "go"}]
+  rep1 = await agent1.complete(agent1.messages, agent1.tools)
+  msg1 = rep1.message()
+  assert msg1["thinking_blocks"] == [
+      {"type": "thinking", "thinking": "step-a", "signature": sig_complete}
+  ]
+  assert "reasoning_content" not in msg1
+  assert "reasoning_details" not in msg1
+  agent1.messages.append(msg1)
+  agent1.messages.append({"role": "tool", "tool_call_id": "tc_1", "content": "ok"})
+  await agent1.complete(agent1.messages, agent1.tools)
+  replayed_asst1 = captured_requests[1][2]
+  assert replayed_asst1["role"] == "assistant"
+  assert replayed_asst1["thinking_blocks"] == [
+      {"type": "thinking", "thinking": "step-a", "signature": sig_complete}
+  ]
+  assert replayed_asst1["tool_calls"][0]["id"] == "tc_1"
+
+  # Fixture 2: two fragments with closing signature + redacted block + stripped unsigned block
+  captured_requests.clear()
+  agent2 = harness.EngineeringHarness(
+      _make_mock_session(),
+      config=cfg,
+      client=types.SimpleNamespace(chat=types.SimpleNamespace(completions=_FakeCompletions("fragment_plus_redacted"))),
+  )
+  agent2.messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "go"}]
+  rep2 = await agent2.complete(agent2.messages, agent2.tools)
+  msg2 = rep2.message()
+  assert msg2["thinking_blocks"] == [
+      {"type": "thinking", "thinking": "frag1_frag2", "signature": sig_frag},
+      {"type": "redacted_thinking", "data": redacted_bytes},
+  ]
+  agent2.messages.append(msg2)
+  agent2.messages.append({"role": "tool", "tool_call_id": "tc_2", "content": "file body"})
+  await agent2.complete(agent2.messages, agent2.tools)
+  replayed_asst2 = captured_requests[1][2]
+  assert replayed_asst2["thinking_blocks"] == [
+      {"type": "thinking", "thinking": "frag1_frag2", "signature": sig_frag},
+      {"type": "redacted_thinking", "data": redacted_bytes},
+  ]
+
+  # Negative check: interrupted stream raises and does not append partial turn
+  class _InterruptedCompletions:
+    async def create(self, **kwargs):
+      async def _gen():
+        yield _chunk(model_extra={"thinking_blocks": [{"type": "thinking", "thinking": "half"}]})
+        raise harness.StreamCut("stream cut mid-turn")
+      return _gen()
+
+  agent3 = harness.EngineeringHarness(
+      _make_mock_session(),
+      config=cfg,
+      client=types.SimpleNamespace(chat=types.SimpleNamespace(completions=_InterruptedCompletions())),
+  )
+  agent3.messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "go"}]
+  # Avoid sleeping during retry waits in unit test
+  orig_waits = harness.RETRY_WAITS
+  harness.RETRY_WAITS = ()
+  try:
+    with pytest.raises(harness.StreamCut):
+      await agent3.complete(agent3.messages, agent3.tools)
+  finally:
+    harness.RETRY_WAITS = orig_waits
+  assert len(agent3.messages) == 2
+
+  # Negative check: reasoning_content / reasoning_details alone never create thinking_blocks
+  rep4 = harness.Reply()
+  rep4.text = "hello"
+  msg4 = rep4.message()
+  assert "thinking_blocks" not in msg4

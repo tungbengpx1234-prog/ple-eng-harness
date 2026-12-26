@@ -111,8 +111,6 @@ DELTA_FIELDS = {
     "reasoning",
     "reasoning_content",
     "reasoning_details",
-    "thinking_blocks",
-    "extra_content",
 }
 BAD_REQUEST = frozenset({
     "invalid_request_error",
@@ -316,13 +314,92 @@ def visible(text: str) -> str:
 
 
 def extra_fields(part: Any, known: set[str]) -> dict[str, Any]:
-  extra = getattr(part, "model_extra", None) or {}
-  if not isinstance(extra, dict):
-    return {}
-  return {k: v for k, v in extra.items() if k not in known and v is not None}
+  extra = getattr(part, "model_extra", None)
+  if isinstance(extra, dict):
+    out = {k: v for k, v in extra.items() if k not in known and v is not None}
+  else:
+    out = {}
+  # Also preserve provider extras exposed as direct attributes (e.g., mocks or SDK fields).
+  for k in ("thinking_blocks", "provider_specific_fields", "extra_content"):
+    if k not in known and k not in out:
+      v = getattr(part, k, None)
+      if v is not None:
+        out[k] = v
+  return out
+
+
+def thinking_blocks(
+    blocks: list[dict[str, Any]], new: list[Any]
+) -> list[dict[str, Any]]:
+  """Accumulates streamed Claude `thinking_blocks` deltas.
+
+  Joins consecutive deltas into the current block until a `signature` closes it;
+  redacted blocks (containing `data`) arrive whole and are kept separate.
+  Preserves exact ordering and opaque bytes of `signature` and `data`.
+  """
+  out = [dict(b) for b in blocks]
+  for b in new:
+    if not isinstance(b, dict):
+      continue
+    last = out[-1] if out else None
+    if (
+        last is None
+        or last.get("signature")
+        or last.get("data")
+        or b.get("data")
+        or (b.get("type") is not None and last.get("type") != b.get("type"))
+    ):
+      out.append(dict(b))
+      continue
+    if "thinking" in b and b.get("thinking") is not None:
+      last["thinking"] = (last.get("thinking") or "") + b["thinking"]
+    if b.get("signature"):
+      last["signature"] = b["signature"]
+    for k, v in b.items():
+      if k not in ("type", "thinking", "signature") and v is not None:
+        last[k] = v
+  return out
+
+
+def signed(block: Any) -> bool:
+  """Returns whether `block` is a complete signed or redacted thinking block."""
+  if not isinstance(block, dict):
+    return False
+  sig = block.get("signature")
+  data = block.get("data")
+  return bool(sig) or bool(data)
+
+
+def drop_thinking(
+    message: dict[str, Any], unless: Any = lambda block: False
+) -> dict[str, Any]:
+  """Filters `thinking_blocks` in `message`, keeping only blocks matching `unless`."""
+  if isinstance(message.get("thinking_blocks"), list):
+    kept = [b for b in message["thinking_blocks"] if unless(b)]
+    if kept:
+      message["thinking_blocks"] = kept
+    else:
+      message.pop("thinking_blocks", None)
+  fields = message.get("provider_specific_fields")
+  if isinstance(fields, dict) and isinstance(
+      fields.get("thinking_blocks"), list
+  ):
+    kept = [b for b in fields["thinking_blocks"] if unless(b)]
+    new_fields = dict(fields)
+    if kept:
+      new_fields["thinking_blocks"] = kept
+    else:
+      new_fields.pop("thinking_blocks", None)
+    if new_fields:
+      message["provider_specific_fields"] = new_fields
+    else:
+      message.pop("provider_specific_fields", None)
+  return message
 
 
 def merged(old: Any, new: Any, key: str = "") -> Any:
+  if key == "thinking_blocks" and isinstance(new, list):
+    return thinking_blocks(old if isinstance(old, list) else [], new)
   if old is None:
     return new
   if isinstance(old, str) and isinstance(new, str):
@@ -335,6 +412,58 @@ def merged(old: Any, new: Any, key: str = "") -> Any:
       out[k] = merged(out.get(k), v, k)
     return out
   return new
+
+
+def _select_compaction_tail(
+    body: list[dict[str, Any]], target_tail: int = 4
+) -> list[dict[str, Any]]:
+  """Selects recent turns from `body` without splitting assistant+tool groups.
+
+  An assistant message declaring `tool_calls` and all immediately following
+  `role == "tool"` messages form one atomic group that is either kept whole or
+  dropped whole, preventing orphaned tool results.
+  """
+  if not body:
+    return []
+  groups: list[list[dict[str, Any]]] = []
+  i = 0
+  n = len(body)
+  while i < n:
+    m = body[i]
+    if m.get("role") == "assistant" and m.get("tool_calls"):
+      grp = [m]
+      j = i + 1
+      while j < n and body[j].get("role") == "tool":
+        grp.append(body[j])
+        j += 1
+      groups.append(grp)
+      i = j
+    else:
+      groups.append([m])
+      i += 1
+
+  # Drop any leading orphaned tool-only groups that have no preceding assistant.
+  valid_groups = [g for g in groups if g[0].get("role") != "tool"]
+  if not valid_groups:
+    return []
+
+  kept: list[list[dict[str, Any]]] = []
+  kept_len = 0
+  for grp in reversed(valid_groups):
+    if not kept:
+      kept.append(grp)
+      kept_len += len(grp)
+      continue
+    if kept_len >= target_tail:
+      break
+    # Do not keep every single group when older groups exist to compact away.
+    if len(kept) + 1 >= len(valid_groups):
+      break
+    kept.append(grp)
+    kept_len += len(grp)
+
+  kept.reverse()
+  return [m for grp in kept for m in grp]
 
 
 def marked(messages: list[dict[str, Any]], enable_cache_mark: bool) -> list[dict[str, Any]]:
@@ -491,7 +620,7 @@ class Reply:
       msg["tool_calls"] = tool_calls
     if self.extra:
       msg.update(self.extra)
-    return msg
+    return drop_thinking(msg, unless=signed)
 
 
 class OutOfTime(Exception):
@@ -1116,8 +1245,11 @@ class EngineeringHarness:
     if reserve is None:
       reserve = self.finish_margin
     remedied: set[str] = set()
+    using_active = messages is self.messages
 
     for attempt in range(len(RETRY_WAITS) + 1):
+      if using_active:
+        messages = self.messages
       left = self.session.time_left()
       timeout = None
       if left is not None:
@@ -1566,8 +1698,8 @@ elif ext == ".zip":
     if not notes:
       return trimmed
 
-    tail = self.messages[-4:]
-    self.messages = [
+    tail = _select_compaction_tail(self.messages[2:], target_tail=4)
+    self.messages[:] = [
         self.messages[0],
         self.messages[1],
         {
