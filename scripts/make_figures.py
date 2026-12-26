@@ -21,15 +21,24 @@ FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 FONT_B = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 FONT_M = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
 
-# telemetry.py locked Stage 2 prices for google-cloud/gemini-4-neon (USD per 1M)
-PRICE_IN, PRICE_OUT, PRICE_CACHE = 3.00, 15.00, 0.15
+# Standard OpenAI gpt-4.1-mini prices (USD per 1M tokens) for the 29 local
+# proxy worker runs. Formula:
+#   cache_adjusted = ((prompt - cached) * PRICE_IN
+#                     + cached * PRICE_CACHE
+#                     + completion * PRICE_OUT) / 1e6
+#   uncached       = (prompt * PRICE_IN + completion * PRICE_OUT) / 1e6
+# The gemini-4-neon string in manifest.json / trajectories is only the alias
+# sent to that local proxy, not a Gemini/Vertex execution.
+PRICE_IN, PRICE_OUT, PRICE_CACHE = 0.40, 1.60, 0.10
 
 # Offline replay of verify/deliverables.py on the 29 saved artifacts (WRITEUP section 1).
 NORMALIZED_BLOCKS = {"data-hall-device-takeoff", "seismic-diaphragm-shear", "pre-application-capacity-response"}
 # Markers that overlap on Figure 2 get an external numbered callout (dx, dy).
+# After gpt-4.1-mini repricing, three score-0 tasks sit on the left of the axis.
 CALLOUT = {
-    "data-hall-mep-routing-offset": (-70, -120),
-    "solar-witness-test-package": (60, -120),
+    "data-hall-mep-routing-offset": (-78, -118),
+    "solar-witness-test-package": (0, -168),
+    "data-center-site-model": (168, -96),
 }
 
 RAW_ONLY_BLOCKS = {
@@ -50,6 +59,7 @@ def load():
     fm = traj["final_metrics"]
     p, c, k = fm["total_prompt_tokens"], fm["total_completion_tokens"], fm["total_cached_tokens"]
     cost = ((p - k) * PRICE_IN + k * PRICE_CACHE + c * PRICE_OUT) / 1e6
+    uncached_cost = (p * PRICE_IN + c * PRICE_OUT) / 1e6
     agent_steps = sum(1 for s in traj["steps"] if s["source"] == "agent")
     last = [s for s in traj["steps"] if s["source"] == "agent"][-1]
     rows.append({
@@ -58,6 +68,10 @@ def load():
         "ended": meta["ended"],
         "score": float(meta["reward"]),
         "cost": cost,
+        "uncached_cost": uncached_cost,
+        "prompt": p,
+        "cached": k,
+        "completion": c,
         "agent_steps": agent_steps,
         "traj_steps": len(traj["steps"]),
         "final": str(last.get("message") or ""),
@@ -183,18 +197,18 @@ def fig2(rows, path: Path):
   W, H = 2300, 1500
   img = Image.new("RGB", (W, H), "white")
   d = ImageDraw.Draw(img)
-  d.text((60, 36), "Figure 2. PLE dev set (29 tasks): official score vs. cache-adjusted Stage 2-priced cost", font=font(42, True), fill="#1a1a1a")
-  d.text((60, 98), "Artifacts: google-cloud/gemini-4-neon on the prior harness. Cost from trajectory.json tokens at telemetry.py gemini-4-neon prices. Numbers match the key on the right.", font=font(25), fill="#444444")
+  d.text((60, 36), "Figure 2. PLE dev set (29 tasks): official score vs. cache-adjusted gpt-4.1-mini cost", font=font(40, True), fill="#1a1a1a")
+  d.text((60, 98), "Worker: openai/gpt-4.1-mini via local proxy (manifest alias gemini-4-neon is not a Gemini run). Cost from trajectory.json tokens at $0.40 / $0.10 / $1.60 per 1M. Numbers match the key.", font=font(22), fill="#444444")
 
   left, right, top, bottom = 170, 1560, 180, 1320
-  xmax, ymax = 3.0, 0.20
+  xmax, ymax = 1.2, 0.20
   def X(c):
     return left + (right - left) * c / xmax
   def Y(s):
     return bottom - (bottom - top) * s / ymax
 
   for i in range(7):
-    c = i * 0.5
+    c = i * 0.2
     d.line((X(c), top, X(c), bottom), fill="#eeeeee", width=2)
     lab = f"{c:.1f}"
     w, _ = text_size(d, lab, font(24))
@@ -212,7 +226,7 @@ def fig2(rows, path: Path):
   y = Y(mean)
   for x in range(left, right, 24):
     d.line((x, y, x + 12, y), fill="#1f4e79", width=3)
-  lab = "Cache-adjusted cost per task (USD, gemini-4-neon Stage 2 prices)"
+  lab = "Cache-adjusted cost per task (USD, OpenAI gpt-4.1-mini prices)"
   w, _ = text_size(d, lab, font(28))
   d.text(((left + right) / 2 - w / 2, bottom + 62), lab, font=font(28), fill="#1a1a1a")
   ylab = Image.new("RGBA", (520, 50), (255, 255, 255, 0))
@@ -367,7 +381,18 @@ def main():
   agent_steps = sum(r["agent_steps"] for r in rows)
   traj_steps = sum(r["traj_steps"] for r in rows)
   print(f"tasks={len(rows)} agent_steps={agent_steps} trajectory_steps={traj_steps}")
+  total = sum(r["cost"] for r in rows)
+  zero_cost = sum(r["cost"] for r in rows if r["score"] == 0)
+  print(f"pricing=gpt-4.1-mini in={PRICE_IN} cache={PRICE_CACHE} out={PRICE_OUT} USD/1M")
+  uncached_total = sum(r["uncached_cost"] for r in rows)
+  prompt = sum(r["prompt"] for r in rows)
+  cached = sum(r["cached"] for r in rows)
+  completion = sum(r["completion"] for r in rows)
+  print(f"tokens prompt={prompt} uncached={prompt - cached} cached={cached} completion={completion}")
+  print(f"cache_adjusted_total={total:.6f} uncached_total={uncached_total:.6f} zero_score_cost={zero_cost:.6f}")
   print(f"spearman_cost_score={rho:.4f}")
+  for r in sorted(rows, key=lambda x: (x["cost"], x["task"])):
+    print(f"  {r['task']}: score={r['score']:.6f} cost={r['cost']:.6f}")
   print("zero declared done:", declared)
   print("zero self-declared unfinished:", admitted)
   runs = {}

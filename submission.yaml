@@ -18,8 +18,9 @@
 # Stage 2 target model (default: google-cloud/gemini-4-neon; cheaper Pareto option: google-cloud/gemini-4-hydrogen).
 # For local dev runs with OPENAI_API_KEY, temporarily set model_api: openai/<model> (e.g. openai/gpt-4.1-mini or openai/gpt-6-astra)
 # and pass --env-file outside this repo. Switch back to google-cloud/<id> before committing for Stage 2.
+# The 29 committed artifacts/ runs used openai/gpt-4.1-mini through a local proxy; see WRITEUP.md.
 name: ple-eng-harness
-model_api: google-cloud/claude-opus-5-5
+model_api: google-cloud/gemini-4-neon
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
