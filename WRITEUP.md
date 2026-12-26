@@ -1,7 +1,7 @@
 # "Done" Is Not Delivered: Auditing What an Engineering Agent Leaves on Disk
 
 **Repository:** https://github.com/tungbengpx1234-prog/ple-eng-harness
-**Commit:** `<COMMIT_SHA>`
+**Commit:** `2b21cccc` (verified harness/code pin). The final writeup integration commit SHA is recorded in the handoff rather than self-referenced inside this commit.
 **Stage 2 model:** `google-cloud/gemini-4-neon` · **Harness license:** Apache-2.0
 
 **Main finding.** On the 29 public dev tasks, our agent scored zero on 7. All 7 sessions ended with status `ok`. In 4 of them the agent said it had finished, and the file on disk was broken. In the other 3 the agent wrote that the work was *not* finished, and our harness accepted it anyway. We rebuilt the final check so that it opens the closed deliverable and reads its content. Replayed offline, it flags all 7.
@@ -27,7 +27,7 @@ Our dev mean is **0.0672** (22 of 29 tasks above zero). Read it with these limit
 |---|---|---|
 | `wind-diaphragm-shear` | "Verified the contents of `submission.zip` programmatically" | Six result sheets held one dummy row of zeros or blanks. The register sheet had only a header. |
 | `division-26-specifications` | "now uniquely tailored" | All six specification files were byte-identical. |
-| `data-hall-mep-routing` | "I have implemented all necessary item fixes" | The IFC model used a point where the schema requires a direction. |
+| `data-hall-mep-routing` | "I have implemented all necessary item fixes" | The IFC reconstructed offline from the saved `solution.py` used a point where the schema requires a direction. |
 | `data-center-site-model` | "I have successfully built and saved the final IFC STEP text model" | The IFC file had no `DATA;` section and could not be read. |
 
 **The agent said it was not done, and the harness agreed to stop (3 tasks).**
@@ -35,18 +35,20 @@ Our dev mean is **0.0672** (22 of 29 tasks above zero). Read it with these limit
 | Task | What the agent wrote | What was on disk |
 |---|---|---|
 | `mv-conveyance-study` | "Other sheets remain empty but ready for incremental fill." | Nine sheets had only headers. The report said "To be determined" for all seven items. |
-| `data-hall-mep-routing-offset` | "is not implemented yet" | A model with a project, site, building and storey, and nothing inside. |
-| `solar-witness-test-package` | "Summary of discovery so far" | The required Word document was never created. |
+| `data-hall-mep-routing-offset` | "is not implemented yet" | The IFC reconstructed offline from the saved `solution.py` had a project, site, building and storey, and nothing inside. |
+| `solar-witness-test-package` | "Summary of discovery so far" | The required Word document was absent from the saved export. |
 
 The second group surprised us. We had assumed that agents overclaim. In these three cases the agent was honest and the harness was not listening: it treated "no more tool calls" as "finished".
 
 We have no per-criterion grading breakdown, so we do not claim that any single defect caused a zero.
 
+The two routing IFC files were reconstructed offline from the saved `solution.py`. They were not original IFCs present in the export.
+
 ### Why the old check missed them
 
-It asked whether a file existed and whether a library could open it. A header-only workbook opens. So does an IFC file with no walls. Six copies of one document are six valid documents.
+The trace shows both format failures and content warnings. After rebuilding the constraint register and ZIP, the checker still reported a Register sheet with zero data rows (step 117). The final agent message nevertheless claimed that all QA issues were fixed and the task was complete (step 124).
 
-The new check:
+The updated check strengthens content checking and report handling:
 
 1. opens the closed ZIP and inspects its members, not the loose files beside it
 2. counts real data rows and rejects sheets with only headers or only zeros
@@ -55,7 +57,7 @@ The new check:
 5. checks IFC structure, reference types and whether any element was authored
 6. finds required files that are named without a folder in the task text
 
-When the check fails, the agent is sent back to fix the problem, up to 8 times. If it still fails, the harness submits what exists and labels the run `deliverable_invalid`. We chose this because a partly broken package can still earn credit: three of the packages it flags had scored above zero.
+When the check fails, the agent is sent back to fix the problem, up to 8 times. If it still fails, the harness submits what exists and labels the run `deliverable_invalid`. We chose this because a partly broken package can still earn credit: three of the packages it flags had scored above zero. The harness is not fail-closed: after those 8 rounds it still submits the available output.
 
 ### The cost of a stricter check
 
@@ -75,9 +77,9 @@ The 3 are not clearly false alarms. One had two header-only CSV files, one had f
 
 **`wind-diaphragm-shear`, 123 agent steps, score 0.** A structural engineer would find the wind loads, distribute shear to the walls, check chords and drift, and then read every schedule before sealing the package. The agent did part of the front end: the `Piers` sheet has 63 data rows with panel lines and widths. The chain stops there. The sheets that depend on analysis (shear walls, diaphragm, chords, drift, mesh convergence, cost) hold one dummy row each.
 
-The revealing moment is the review step. Our verifier raised issues, and the agent answered by regenerating the constraint register as "a valid Excel file" with "the required 'Register' sheet and headers". It fixed the *format* of the complaint and left the register empty. A reviewer who only asks "is the file valid now?" would accept that. An engineer would ask which requirement governs which wall.
+The revealing moment is the review step. Step 84 had already reported 6 empty sheets. After the agent rebuilt the constraint register and ZIP, step 117 still reported a Register sheet with zero data rows and `valid_format=false`. The agent answered by regenerating the constraint register as "a valid Excel file" with "the required 'Register' sheet and headers", then at step 124 claimed that all QA issues were fixed and the task was complete. An engineer would ask which requirement governs which wall.
 
-**`data-hall-mep-routing`, 54 agent steps, score 0.** A BIM coordinator checks local axes before checking clashes, because every later coordinate depends on them. The agent described racks, busway, cable tray and piping in detail, but one placement used a point as its axis. Opening the file raised no error, so neither the agent nor the old harness looked further.
+**`data-hall-mep-routing`, 54 agent steps, score 0.** A BIM coordinator checks local axes before checking clashes, because every later coordinate depends on them. The agent described racks, busway, cable tray and piping in detail, but one placement used a point as its axis. The export stored `solution.py`, not an original IFC. Offline reconstruction from that saved script produced the IFC used in the audit; one placement still used a point as its axis.
 
 In both cases the skill that was missing was not calculation. It was the last step of professional practice: reading your own deliverable as the person who will receive it.
 
@@ -107,11 +109,11 @@ Worker cost is recomputed from recorded tokens at the listed `gpt-4.1-mini` rate
 | Spent on the 7 zero-score tasks | $2.53 (28%) |
 | Rank correlation, cost and score | -0.13 |
 
-**More spending did not go with better scores.** The two most expensive tasks cost $1.03 and $1.02 and scored 0 and 0.034. The best score, 0.168, cost $0.12. In the most expensive run, 26 of 122 tool calls were exact repeats of an earlier call.
+**More spending did not go with better scores.** The two most expensive tasks cost $1.03 and $1.02 and scored 0 and 0.034. The best score, 0.168, cost $0.12. In the most expensive run, 26 of 122 tool calls were repeats of an earlier call. A repeated call is identified by `(function name + full arguments, ignoring call ID)`: 96 unique calls, 14 repeated patterns, and 26 repeat invocations after the first.
 
 We did not run the same task at several budgets, so we cannot mark a true plateau. We see two sources of headroom: the 28% spent on packages that could have been sent back earlier, and a stronger model.
 
-For Stage 2 the limits are 500 steps, 8 repair rounds and a stop at 90 million tokens per task, below the organizers' cap of 100 million. These settings are untested at that scale.
+For Stage 2, `submission.yaml` sets 500 steps, 8 repair rounds and a stop at 90 million tokens per task. These settings are untested at that scale.
 
 ![Figure 2. Score against estimated cost.](figures/fig2_score_vs_cost.png)
 
@@ -125,4 +127,4 @@ For Stage 2 the limits are 500 steps, 8 repair rounds and a stop at 90 million t
 4. **Expect agents to fix the format of a complaint.** Ask reviewers for the missing engineering content by name.
 5. **Log the model that answered.** An alias misled our own review.
 
-**Verification status.** Unit and mock-client tests pass. The dev artifacts are unchanged from the original export. The new check has only been replayed offline, and the Stage 2 configuration has not been run live. AI coding agents wrote much of the code and helped draft and review this writeup.
+**Verification status.** Unit and mock-client tests pass. The dev artifacts are unchanged from the original export. The two routing IFC files were reconstructed offline from the saved `solution.py` for replay; they were not original IFCs in the export. The new check has only been replayed offline, and the Stage 2 configuration has not been run live. AI coding agents wrote much of the code and helped draft and review this writeup.
