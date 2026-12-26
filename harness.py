@@ -562,7 +562,7 @@ class Reply:
     self.calls: dict[int, dict[str, Any]] = {}
     self.extra: dict[str, Any] = {}
     self.usage: Any = None
-    self.finish: str = "stop"
+    self.finish: str | None = None
 
   def add_call(self, part: Any) -> None:
     idx = getattr(part, "index", None)
@@ -1377,6 +1377,7 @@ class EngineeringHarness:
       kwargs["tool_choice"] = "none"
 
     reply = Reply()
+    saw_finish = False
     stream = await self.client.chat.completions.create(**kwargs)
     async for chunk in stream:
       err = getattr(chunk, "error", None)
@@ -1388,8 +1389,10 @@ class EngineeringHarness:
       if not choices:
         continue
       choice = choices[0]
-      if getattr(choice, "finish_reason", None):
-        reply.finish = choice.finish_reason
+      finish_reason = getattr(choice, "finish_reason", None)
+      if isinstance(finish_reason, str) and finish_reason:
+        reply.finish = finish_reason
+        saw_finish = True
       delta = getattr(choice, "delta", None)
       if delta is None:
         continue
@@ -1400,6 +1403,8 @@ class EngineeringHarness:
         reply.add_call(tc)
       for k, v in extra_fields(delta, DELTA_FIELDS).items():
         reply.extra[k] = merged(reply.extra.get(k), v, k)
+    if not saw_finish:
+      raise StreamCut("Stream ended without finish_reason")
     return reply
 
   async def respond(
@@ -1437,6 +1442,7 @@ class EngineeringHarness:
       kwargs["tool_choice"] = tool_choice
 
     reply = Reply()
+    saw_finish = False
     stream = await self.client.responses.create(**kwargs)
     async for event in stream:
       kind = getattr(event, "type", "")
@@ -1460,6 +1466,9 @@ class EngineeringHarness:
             reply.finish = "tool_calls" if reply.calls else "stop"
           else:
             reply.finish = "length"
+          saw_finish = True
+    if not saw_finish:
+      raise StreamCut("Stream ended without finish_reason")
     return reply
 
   async def record(self, reply: Reply) -> None:

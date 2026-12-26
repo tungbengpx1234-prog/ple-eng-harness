@@ -1682,3 +1682,88 @@ async def test_p1_3_signed_and_redacted_thinking_blocks_preserved_and_replayed()
   rep4.text = "hello"
   msg4 = rep4.message()
   assert "thinking_blocks" not in msg4
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_eof_without_finish_reason_raises_and_skips_tool_dispatch():
+  """Chat Completions EOF with finish_reason=None must raise StreamCut.
+
+  An unsigned opaque thinking block plus a complete read_file tool call is not
+  a finished turn when every chunk has finish_reason=None and the iterator
+  ends normally. The worker must not append that partial assistant message or
+  dispatch read_file.
+  """
+  dispatched: list[str] = []
+
+  class _EofWithoutFinishCompletions:
+    async def create(self, **kwargs):
+      return _make_stream([
+          _chunk(
+              model_extra={
+                  "thinking_blocks": [
+                      {
+                          "type": "thinking",
+                          "thinking": "opaque unsigned plan for notes.txt",
+                      }
+                  ]
+              },
+              finish_reason=None,
+          ),
+          _chunk(
+              tool_calls=[
+                  _tc_delta(
+                      0,
+                      cid="tc_eof_read",
+                      name="read_file",
+                      arguments='{"path":"notes.txt"}',
+                  )
+              ],
+              finish_reason=None,
+          ),
+      ])
+
+  cfg = harness.HarnessConfig(
+      model_api="google-cloud/claude-opus-5-5",
+      model_name="claude-opus-5-5",
+      enable_survey=False,
+      enable_deliverable_check=False,
+      enable_verifier=False,
+  )
+  agent = harness.EngineeringHarness(
+      _make_mock_session(),
+      config=cfg,
+      client=types.SimpleNamespace(
+          chat=types.SimpleNamespace(completions=_EofWithoutFinishCompletions())
+      ),
+  )
+  agent.messages = [
+      {"role": "system", "content": "sys"},
+      {"role": "user", "content": "Read notes.txt"},
+  ]
+
+  orig_run_tool = agent.run_tool
+
+  async def _tracking_run_tool(name, args, read_only=False):
+    dispatched.append(name)
+    return await orig_run_tool(name, args, read_only=read_only)
+
+  agent.run_tool = _tracking_run_tool
+  orig_waits = harness.RETRY_WAITS
+  harness.RETRY_WAITS = ()
+  try:
+    with pytest.raises(harness.StreamCut, match="Stream ended without finish_reason"):
+      await agent.stream(agent.messages, agent.tools)
+    with pytest.raises(harness.StreamCut, match="Stream ended without finish_reason"):
+      await agent.complete(agent.messages, agent.tools)
+    await agent._worker_loop()
+  finally:
+    harness.RETRY_WAITS = orig_waits
+
+  assert all(m.get("role") != "assistant" for m in agent.messages)
+  assert not any(
+      (tc.get("function") or {}).get("name") == "read_file"
+      for m in agent.messages
+      for tc in (m.get("tool_calls") or [])
+  )
+  assert "read_file" not in dispatched
+  assert agent.telemetry.termination_reason == FailureCategory.API_ERROR
