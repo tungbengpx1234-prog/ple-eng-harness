@@ -120,7 +120,7 @@ def fig1(path: Path):
     ("2. Contract Extract", "verify/deliverables.py", "#2ca02c", "#eaf6ea", [
         "Parse required output", "paths; exclude Turn-0", "inputs and bare-word", "input-path noise"]),
     ("3. Guarded Worker", "harness.py + guards.py", "#d99a00", "#fff6df", [
-        "Streaming + prompt cache", "Head+tail clip, compaction", "Loop breaker", "Step / USD / time /", "90M-token stop (incl. cache)"]),
+        "Streaming + prompt cache", "Head+tail clip, compaction", "Loop breaker", "Step / USD / time limits", "90M-token stop", "  (incl. cache tokens)"]),
     ("4. Deliverable Gate", "verify/deliverables.py", "#7b4fb3", "#f2ecfa", [
         "Re-open closed ZIPs", "STEP types, IFC elements", "Excel data rows, docx", "uniqueness, placeholders", "Nudge on failure (<= 8)"]),
     ("5. Read-Only QA", "verify/verifier.py", "#d62728", "#fdecec", [
@@ -138,7 +138,8 @@ def fig1(path: Path):
     d.text((x + 24, top + 76), mod, font=font(22, mono=True), fill="#333333")
     d.line((x + 24, top + 118, x + bw - 24, top + 118), fill=color, width=2)
     for j, line in enumerate(lines):
-      d.text((x + 24, top + 140 + j * 44), "• " + line, font=font(24), fill="#222222")
+      prefix = "  " if line.startswith("  ") else "• "
+      d.text((x + 24, top + 140 + j * 44), prefix + line.lstrip(), font=font(24), fill="#222222")
     centers.append(x + bw // 2)
     if i < n - 1:
       ax = x + bw + 4
@@ -147,24 +148,27 @@ def fig1(path: Path):
       d.polygon([(ax + gap - 10, ay - 12), (ax + gap - 10, ay + 12), (ax + gap - 2, ay)], fill="#555555")
 
   # feedback arrows below boxes
-  y1 = top + bh + 70
+  y1 = top + bh + 64
   c3, c4, c5 = centers[2], centers[3], centers[4]
+  c3_inner = c3 + 45
+  c3_outer = c3 - 55
   d.line((c4, top + bh, c4, y1), fill="#7b4fb3", width=5)
-  d.line((c4, y1, c3, y1), fill="#7b4fb3", width=5)
-  d.line((c3, y1, c3, top + bh + 14), fill="#7b4fb3", width=5)
-  d.polygon([(c3 - 12, top + bh + 16), (c3 + 12, top + bh + 16), (c3, top + bh + 2)], fill="#7b4fb3")
+  d.line((c4, y1, c3_inner, y1), fill="#7b4fb3", width=5)
+  d.line((c3_inner, y1, c3_inner, top + bh + 14), fill="#7b4fb3", width=5)
+  d.polygon([(c3_inner - 12, top + bh + 16), (c3_inner + 12, top + bh + 16), (c3_inner, top + bh + 2)], fill="#7b4fb3")
   label = "Deliverable nudge (<= 8): issues sent back to worker"
   w, _ = text_size(d, label, font(24, True))
-  d.text(((c3 + c4) // 2 - w // 2, y1 + 12), label, font=font(24, True), fill="#7b4fb3")
+  label_x = max((c3_inner + c4) // 2 - w // 2, c3_outer + 24)
+  d.text((label_x, y1 + 12), label, font=font(24, True), fill="#7b4fb3")
 
-  y2 = y1 + 110
+  y2 = y1 + 114
   d.line((c5, top + bh, c5, y2), fill="#d62728", width=5)
-  d.line((c5, y2, c3 + 60, y2), fill="#d62728", width=5)
-  d.line((c3 + 60, y2, c3 + 60, top + bh + 14), fill="#d62728", width=5)
-  d.polygon([(c3 + 48, top + bh + 16), (c3 + 72, top + bh + 16), (c3 + 60, top + bh + 2)], fill="#d62728")
+  d.line((c5, y2, c3_outer, y2), fill="#d62728", width=5)
+  d.line((c3_outer, y2, c3_outer, top + bh + 14), fill="#d62728", width=5)
+  d.polygon([(c3_outer - 12, top + bh + 16), (c3_outer + 12, top + bh + 16), (c3_outer, top + bh + 2)], fill="#d62728")
   label = "QA fix loop (<= 2 rounds), then deliverable gate re-check"
   w, _ = text_size(d, label, font(24, True))
-  d.text(((c3 + c5) // 2 - w // 2 + 30, y2 + 12), label, font=font(24, True), fill="#d62728")
+  d.text(((c3_outer + c5) // 2 - w // 2, y2 + 12), label, font=font(24, True), fill="#d62728")
 
   y3 = y2 + 80
   d.rounded_rectangle((60, y3, W - 60, y3 + 150), radius=18, fill="#f5f5f5", outline="#888888", width=3)
@@ -279,8 +283,8 @@ def fig3(rows, path: Path):
   W, H = 2200, 1250
   img = Image.new("RGB", (W, H), "white")
   d = ImageDraw.Draw(img)
-  d.text((60, 36), "Figure 3. Dev-set audit: 29 tasks, all ended \"ok\"", font=font(42, True), fill="#1a1a1a")
-  d.text((60, 98), "Scores from manifest.json; final messages from the last agent step of each trajectory.json.", font=font(25), fill="#444444")
+  d.text((60, 36), "Figure 3. Dev-set audit: 29 tasks (28 ended \"ok\", 1 regraded \"ok\")", font=font(42, True), fill="#1a1a1a")
+  d.text((60, 98), "Scores from manifest.json (foundation-strategy: \"ok; graded again from its deliverables\"); final messages from trajectory.json.", font=font(24), fill="#444444")
 
   zero = [r for r in rows if r["score"] == 0]
   declared = sorted(r["task"] for r in zero if not self_declared_unfinished(r["final"]))

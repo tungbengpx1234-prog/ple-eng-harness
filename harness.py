@@ -555,42 +555,87 @@ def _usage_int(obj: Any, name: str) -> int:
     return 0
 
 
-# Cache token fields a provider may report separately from input tokens
-# (Anthropic-style accounting). OpenAI-style `cached_tokens` / `cache_write_tokens`
-# live inside *_details and are already part of prompt/input tokens.
-_SEPARATE_CACHE_FIELDS = (
-    "cache_read_input_tokens",
-    "cache_creation_input_tokens",
-    "cache_read_tokens",
-    "cache_creation_tokens",
-)
+def _first_present_int(obj: Any, names: tuple[str, ...]) -> int | None:
+  if obj is None:
+    return None
+  for name in names:
+    val = _usage_get(obj, name)
+    if val is not None:
+      try:
+        return max(0, int(val))
+      except (TypeError, ValueError):
+        return 0
+  return None
+
+
+def normalize_usage(usage: Any) -> tuple[int, int, int]:
+  """Normalizes provider usage to inclusive (prompt_tokens, completion_tokens, cached_tokens).
+
+  Semantics:
+  - Normalized Chat Completions usage (`prompt_tokens` present, including LiteLLM's
+    Anthropic/Vertex-Anthropic converter) already includes cache reads/writes in
+    `prompt_tokens` even when top-level `cache_read_input_tokens` /
+    `cache_creation_input_tokens` metadata is retained alongside it.
+  - Native Anthropic usage (`input_tokens` / `output_tokens` without `prompt_tokens`)
+    excludes cache reads/writes from `input_tokens`, so separate cache fields are
+    added into the normalized prompt total.
+  - Aliases (`cache_read_input_tokens` vs `cache_read_tokens`, etc.) are reconciled
+    instead of summed.
+  """
+  if usage is None:
+    return (0, 0, 0)
+  raw = _usage_get(usage, "raw_usage") or usage
+
+  chat_prompt = _first_present_int(raw, ("prompt_tokens",))
+  has_chat_prompt = chat_prompt is not None
+  prompt = chat_prompt if has_chat_prompt else (_first_present_int(raw, ("input_tokens",)) or 0)
+  completion = _first_present_int(raw, ("completion_tokens", "output_tokens")) or 0
+  reported_total = _first_present_int(raw, ("total_tokens",))
+
+  details = _usage_get(raw, "prompt_tokens_details") or _usage_get(
+      raw, "input_tokens_details"
+  )
+  detail_cached = _first_present_int(details, ("cached_tokens", "cache_read_tokens"))
+  top_cache_read = _first_present_int(
+      raw, ("cache_read_input_tokens", "cache_read_tokens")
+  )
+  top_cache_creation = _first_present_int(
+      raw, ("cache_creation_input_tokens", "cache_creation_tokens")
+  )
+  separate_cache = (top_cache_read or 0) + (top_cache_creation or 0)
+
+  if separate_cache > 0:
+    if has_chat_prompt:
+      # Chat Completions prompt_tokens is inclusive by contract unless total_tokens
+      # explicitly proves prompt_tokens excluded the separate cache fields.
+      if (
+          reported_total is not None
+          and reported_total == prompt + completion + separate_cache
+      ):
+        prompt += separate_cache
+    else:
+      # Native Anthropic input_tokens excludes cache unless total_tokens explicitly
+      # proves input_tokens already included it.
+      already_inclusive = (
+          reported_total is not None
+          and reported_total == prompt + completion
+          and prompt >= separate_cache
+      )
+      if not already_inclusive:
+        prompt += separate_cache
+
+  cached = detail_cached if detail_cached is not None else (top_cache_read or 0)
+  return (prompt, completion, cached)
 
 
 def counted_tokens_for_cap(usage: Any) -> int:
   """Tokens of one model call counted toward the per-task token cap.
 
-  Counts input + output, including cached tokens. When the provider reports
-  cache reads/writes as separate top-level fields (not included in input
-  tokens), those are added as well, so cache tokens are never excluded.
+  Counts inclusive input + output (including cached reads and cache writes)
+  without double-counting normalized Chat usage that retains cache metadata.
   """
-  if usage is None:
-    return 0
-  raw = _usage_get(usage, "raw_usage") or usage
-  prompt = _usage_get(raw, "prompt_tokens")
-  if prompt is None:
-    prompt = _usage_get(raw, "input_tokens")
-  completion = _usage_get(raw, "completion_tokens")
-  if completion is None:
-    completion = _usage_get(raw, "output_tokens")
-  total = 0
-  for v in (prompt, completion):
-    try:
-      total += max(0, int(v or 0))
-    except (TypeError, ValueError):
-      pass
-  for name in _SEPARATE_CACHE_FIELDS:
-    total += _usage_int(raw, name)
-  return total
+  prompt, completion, _ = normalize_usage(usage)
+  return prompt + completion
 
 
 class MCPServer(taskbridge.MCPClient):
@@ -684,6 +729,10 @@ class Reply:
 
 class OutOfTime(Exception):
   """Raised when the task deadline does not leave enough time for another call."""
+
+
+class TokenCapReached(Exception):
+  """Raised when recorded counted_tokens has reached max_task_tokens."""
 
 
 class CutOff(TimeoutError):
@@ -874,6 +923,8 @@ class EngineeringHarness:
       self.telemetry.step_count += 1
       try:
         reply = await self.complete(self.messages, self.tools, head=head)
+      except TokenCapReached:
+        return await self._stop_on_token_cap(work_t0)
       except OutOfTime:
         self.telemetry.record_phase("work", time.time() - work_t0)
         self.telemetry.add_failure(FailureCategory.TIMEOUT)
@@ -986,11 +1037,17 @@ class EngineeringHarness:
                 finish_margin_sec=self.finish_margin,
             )
         ):
+          if self.token_cap_reached():
+            return await self._stop_on_token_cap(work_t0)
           vt0 = time.time()
-          verdict = await self.run_verifier(
-              worker_summary=text or self.session.final_message,
-              deliverable_report=report,
-          )
+          try:
+            verdict = await self.run_verifier(
+                worker_summary=text or self.session.final_message,
+                deliverable_report=report,
+            )
+          except TokenCapReached:
+            self.telemetry.record_phase("verify", time.time() - vt0)
+            return await self._stop_on_token_cap(work_t0)
           self.telemetry.record_phase("verify", time.time() - vt0)
           self.telemetry.verify_rounds += 1
           if verdict.passed:
@@ -1168,12 +1225,17 @@ class EngineeringHarness:
     last_text = ""
     for _ in range(self.config.max_verifier_steps):
       if self.token_cap_reached():
-        break
+        raise TokenCapReached(
+            f"Token cap reached ({self.counted_tokens} >="
+            f" {self.config.max_task_tokens})"
+        )
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
         break
       try:
         reply = await self.complete(verifier_messages, v_tools, head="")
+      except TokenCapReached:
+        raise
       except (CutOff, OutOfTime, openai.OpenAIError):
         break
 
@@ -1200,6 +1262,11 @@ class EngineeringHarness:
         })
 
     # If verifier ran out of steps without final verdict, force a final verdict call
+    if self.token_cap_reached():
+      raise TokenCapReached(
+          f"Token cap reached ({self.counted_tokens} >="
+          f" {self.config.max_task_tokens})"
+      )
     verifier_messages.append({
         "role": "user",
         "content": (
@@ -1213,12 +1280,16 @@ class EngineeringHarness:
       )
       if visible(reply.text):
         last_text = visible(reply.text)
+    except TokenCapReached:
+      raise
     except (CutOff, OutOfTime, openai.OpenAIError):
       pass
     return parse_verifier_verdict(last_text)
 
   async def finish(self, why: str) -> str:
     """Prompts the model for a final summary without tools."""
+    if self.token_cap_reached():
+      return self.session.final_message
     self.messages.append({
         "role": "user",
         "content": (
@@ -1240,7 +1311,7 @@ class EngineeringHarness:
           head="",
       )
       text = visible(reply.text)
-    except (CutOff, openai.OpenAIError, OutOfTime):
+    except (CutOff, openai.OpenAIError, OutOfTime, TokenCapReached):
       text = ""
     return text or self.session.final_message
 
@@ -1341,6 +1412,11 @@ class EngineeringHarness:
     using_active = messages is self.messages
 
     for attempt in range(len(RETRY_WAITS) + 1):
+      if self.token_cap_reached():
+        raise TokenCapReached(
+            f"Token cap reached ({self.counted_tokens} >="
+            f" {self.config.max_task_tokens})"
+        )
       if using_active:
         messages = self.messages
       left = self.session.time_left()
@@ -1369,6 +1445,11 @@ class EngineeringHarness:
       except (openai.BadRequestError, StreamBadRequest) as exc:
         err = str(exc)
         if await self.remedy(err, remedied, messages):
+          if self.token_cap_reached():
+            raise TokenCapReached(
+                f"Token cap reached ({self.counted_tokens} >="
+                f" {self.config.max_task_tokens})"
+            ) from exc
           continue
         raise
       except (
@@ -1568,19 +1649,10 @@ class EngineeringHarness:
     if reply.usage is None:
       self.prompt_tokens = self.estimate_prompt_tokens()
       return
-    p = getattr(reply.usage, "prompt_tokens", 0) or 0
-    c = getattr(reply.usage, "completion_tokens", 0) or 0
-    cached = (
-        getattr(
-            getattr(reply.usage, "prompt_tokens_details", None),
-            "cached_tokens",
-            0,
-        )
-        or 0
-    )
+    p, c, cached = normalize_usage(reply.usage)
     self.prompt_tokens = p
     self.telemetry.record_llm_usage(p, c, cached)
-    self.counted_tokens += counted_tokens_for_cap(reply.usage)
+    self.counted_tokens += p + c
     await self.session.usage(self.config.model_name, p, c, cached)
 
   async def run_tool(
@@ -1798,7 +1870,7 @@ elif ext == ".zip":
           summary_msgs, self.tools, tool_choice="none", head=""
       )
       notes = visible(reply.text)
-    except (CutOff, OutOfTime, openai.OpenAIError):
+    except (CutOff, OutOfTime, openai.OpenAIError, TokenCapReached):
       notes = ""
     if not notes:
       return trimmed

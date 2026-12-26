@@ -112,6 +112,8 @@ class FakeOpenAIClient:
   async def _chat_create(self, **kwargs):
     self.calls.append({"api": "chat", **kwargs, "messages": list(kwargs.get("messages") or [])})
     turn = self.turns.pop(0)
+    if "error" in turn:
+      raise turn["error"]
     chunks = []
     if turn.get("tool_calls"):
       chunks.append(
@@ -1935,3 +1937,168 @@ async def test_token_cap_stops_before_verifier_calls(tmp_path):
   assert len(client.calls) == 1
   assert agent.telemetry.termination_reason == "token_cap"
   assert "Done. output/report.md written." in final
+
+
+def test_counted_tokens_litellm_normalized_vs_native_exclusive():
+  # LiteLLM 1.90.0 normalized Anthropic Chat usage: cache is already inside
+  # prompt_tokens / total_tokens while top-level cache metadata is retained.
+  litellm_with_details = types.SimpleNamespace(
+      prompt_tokens=200,
+      completion_tokens=10,
+      total_tokens=210,
+      prompt_tokens_details=types.SimpleNamespace(
+          cached_tokens=80, cache_creation_tokens=20
+      ),
+      cache_creation_input_tokens=20,
+      cache_read_input_tokens=80,
+  )
+  assert harness.counted_tokens_for_cap(litellm_with_details) == 210
+  assert harness.normalize_usage(litellm_with_details) == (200, 10, 80)
+
+  litellm_no_details = {
+      "prompt_tokens": 200,
+      "completion_tokens": 10,
+      "total_tokens": 210,
+      "cache_read_input_tokens": 80,
+      "cache_creation_input_tokens": 20,
+  }
+  assert harness.counted_tokens_for_cap(litellm_no_details) == 210
+  assert harness.normalize_usage(litellm_no_details) == (200, 10, 80)
+
+  # Native Anthropic exclusive split (dict and object) must still sum to 210.
+  native_dict = {
+      "input_tokens": 100,
+      "output_tokens": 10,
+      "cache_read_input_tokens": 80,
+      "cache_creation_input_tokens": 20,
+  }
+  native_obj = types.SimpleNamespace(**native_dict)
+  assert harness.counted_tokens_for_cap(native_dict) == 210
+  assert harness.counted_tokens_for_cap(native_obj) == 210
+  assert harness.normalize_usage(native_obj) == (200, 10, 80)
+
+  # Duplicate alias keys must be reconciled, never summed twice.
+  aliased = {
+      "input_tokens": 100,
+      "output_tokens": 10,
+      "cache_read_input_tokens": 80,
+      "cache_read_tokens": 80,
+      "cache_creation_input_tokens": 20,
+      "cache_creation_tokens": 20,
+  }
+  assert harness.counted_tokens_for_cap(aliased) == 210
+
+
+async def test_token_cap_blocks_verifier_forced_final_verdict(tmp_path):
+  cap = 90_000_000
+  session = LocalFakeSession(tmp_path, "Write the report to `output/report.md`.")
+  cfg = harness.HarnessConfig(
+      model_api="google-cloud/claude-opus-5-5",
+      model_name="claude-opus-5-5",
+      enable_survey=False,
+      enable_deliverable_check=False,
+      enable_verifier=True,
+      max_task_tokens=cap,
+      max_steps=500,
+      max_budget_usd=1e9,
+  )
+  turns = [
+      {"content": "Prior worker summary", "usage": (1, 0, 0)},
+      {
+          "tool_calls": [{
+              "id": "v1",
+              "name": "list_files",
+              "arguments": {"path": "."},
+          }],
+          "usage": (1, 0, 0),
+      },
+      {"content": "PASS", "usage": (1, 0, 0)},
+  ]
+  client = FakeOpenAIClient(turns)
+  agent = harness.EngineeringHarness(session, config=cfg, client=client)
+  agent.counted_tokens = cap - 2
+  counts_before: list[int] = []
+  orig_create = client.chat.completions.create
+
+  async def tracked_create(**kwargs):
+    counts_before.append(agent.counted_tokens)
+    return await orig_create(**kwargs)
+
+  client.chat.completions.create = tracked_create
+  final = await agent.run()
+  assert counts_before == [cap - 2, cap - 1]
+  assert not any(c >= cap for c in counts_before)
+  assert len(client.calls) == 2
+  assert agent.counted_tokens == cap
+  assert agent.telemetry.termination_reason == "token_cap"
+  assert final == "Prior worker summary"
+
+
+async def test_token_cap_blocks_outer_retry_after_context_400_compact_summary(tmp_path):
+  cap = 90_000_000
+  session = LocalFakeSession(tmp_path, "Solve task.")
+  cfg = harness.HarnessConfig(
+      model_api="google-cloud/claude-opus-5-5",
+      model_name="claude-opus-5-5",
+      enable_survey=False,
+      enable_deliverable_check=False,
+      enable_verifier=False,
+      max_task_tokens=cap,
+      max_steps=500,
+      max_budget_usd=1e9,
+  )
+  ctx_err = harness.StreamBadRequest(
+      "maximum context length is 16000; request contains 17000 tokens"
+  )
+  turns = [
+      {"error": ctx_err},
+      {"content": "Concise compacted notes", "usage": (1, 0, 0)},
+      {"content": "Forbidden outer retry", "usage": (1, 0, 0)},
+  ]
+  client = FakeOpenAIClient(turns)
+  agent = harness.EngineeringHarness(session, config=cfg, client=client)
+  agent.counted_tokens = cap - 1
+  agent.session.final_message = "Existing summary before context 400"
+  agent.messages = [
+      {"role": "system", "content": "sys"},
+      {"role": "user", "content": "task"},
+      *[{"role": "user", "content": f"old turn {i}"} for i in range(12)],
+  ]
+  counts_before: list[int] = []
+  orig_create = client.chat.completions.create
+
+  async def tracked_create(**kwargs):
+    counts_before.append(agent.counted_tokens)
+    return await orig_create(**kwargs)
+
+  client.chat.completions.create = tracked_create
+  final = await agent._worker_loop()
+  assert counts_before == [cap - 1, cap - 1]
+  assert not any(c >= cap for c in counts_before)
+  assert len(client.calls) == 2
+  assert agent.counted_tokens == cap
+  assert agent.telemetry.termination_reason == "token_cap"
+  assert final == "Existing summary before context 400"
+
+
+async def test_token_cap_finish_at_cap_makes_no_model_call(tmp_path):
+  cap = 90_000_000
+  session = LocalFakeSession(tmp_path, "Solve task.")
+  session.final_message = "Retained prior summary"
+  cfg = harness.HarnessConfig(
+      model_api="google-cloud/claude-opus-5-5",
+      model_name="claude-opus-5-5",
+      enable_survey=False,
+      enable_deliverable_check=False,
+      enable_verifier=False,
+      max_task_tokens=cap,
+      max_steps=500,
+      max_budget_usd=1e9,
+  )
+  client = FakeOpenAIClient([{"content": "Forbidden finish call", "usage": (1, 0, 0)}])
+  agent = harness.EngineeringHarness(session, config=cfg, client=client)
+  agent.counted_tokens = cap
+  agent.messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "task"}]
+  result = await agent.finish("Budget reached")
+  assert len(client.calls) == 0
+  assert result == "Retained prior summary"
