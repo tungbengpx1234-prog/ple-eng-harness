@@ -1,7 +1,7 @@
 # "Done" Is Not Delivered: Auditing What an Engineering Agent Leaves on Disk
 
 **Repository:** https://github.com/tungbengpx1234-prog/ple-eng-harness
-**Commit:** `2b21cccc` (verified harness/code pin). The final writeup integration commit SHA is recorded in the handoff rather than self-referenced inside this commit.
+**Commit:** see the SHA at the top of the Kaggle Writeup.
 **Stage 2 model:** `google-cloud/gemini-4-neon` · **Harness license:** Apache-2.0
 
 **Main finding.** On the 29 public dev tasks, our agent scored zero on 7. All 7 sessions ended with status `ok`. In 4 of them the agent said it had finished, and the file on disk was broken. In the other 3 the agent wrote that the work was *not* finished, and our harness accepted it anyway. We rebuilt the final check so that it opens the closed deliverable and reads its content. Replayed offline, it flags all 7.
@@ -44,7 +44,7 @@ We have no per-criterion grading breakdown, so we do not claim that any single d
 
 The two routing IFC files were reconstructed offline from the saved `solution.py`. They were not original IFCs present in the export.
 
-### Why the old check missed them
+### The old harness saw some of it and still let it through
 
 The trace shows both format failures and content warnings. After rebuilding the constraint register and ZIP, the checker still reported a Register sheet with zero data rows (step 117). The final agent message nevertheless claimed that all QA issues were fixed and the task was complete (step 124).
 

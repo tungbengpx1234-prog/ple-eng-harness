@@ -35,8 +35,9 @@ PRICE_IN, PRICE_OUT, PRICE_CACHE = 0.40, 1.60, 0.10
 NORMALIZED_BLOCKS = {"data-hall-device-takeoff", "seismic-diaphragm-shear", "pre-application-capacity-response"}
 # Markers that overlap on Figure 2 get an external numbered callout (dx, dy).
 # After gpt-4.1-mini repricing, three score-0 tasks sit on the left of the axis.
+# Callout 1 is offset into the plot so it does not cover the 0.025 y-axis tick.
 CALLOUT = {
-    "data-hall-mep-routing-offset": (-78, -118),
+    "data-hall-mep-routing-offset": (110, -200),
     "solar-witness-test-package": (0, -168),
     "data-center-site-model": (168, -96),
 }
@@ -120,6 +121,22 @@ def text_size(draw, s, f):
   return box[2] - box[0], box[3] - box[1]
 
 
+def wrap_text(draw, text, fnt, max_width):
+  words = text.split()
+  lines, cur = [], ""
+  for word in words:
+    trial = word if not cur else cur + " " + word
+    if text_size(draw, trial, fnt)[0] <= max_width:
+      cur = trial
+    else:
+      if cur:
+        lines.append(cur)
+      cur = word
+  if cur:
+    lines.append(cur)
+  return lines or [text]
+
+
 # ---------------------------------------------------------------- figure 1
 def fig1(path: Path):
   W, H = 2200, 1180
@@ -130,15 +147,19 @@ def fig1(path: Path):
 
   stages = [
     ("1. Turn-0 Survey", "tools/survey.py", "#1f77b4", "#eaf3fb", [
-        "Inventory workspace files", "and MCP tools before", "the first model call", "(0 LLM tokens)"]),
+        "Inventory workspace files and MCP tools before the first model call",
+        "(0 LLM tokens)"]),
     ("2. Contract Extract", "verify/deliverables.py", "#2ca02c", "#eaf6ea", [
-        "Parse required output", "paths; exclude Turn-0", "inputs and bare-word", "input-path noise"]),
+        "Parse required output paths; exclude Turn-0 inputs and bare-word input-path noise"]),
     ("3. Guarded Worker", "harness.py + guards.py", "#d99a00", "#fff6df", [
-        "Streaming + prompt cache", "Head+tail clip, compaction", "Loop breaker", "Step / USD / time limits", "90M-token stop", "  (incl. cache tokens)"]),
+        "Streaming + prompt cache", "Head+tail clip, compaction", "Loop breaker",
+        "Step / USD / time limits", "90M-token stop (incl. cache tokens)"]),
     ("4. Deliverable Gate", "verify/deliverables.py", "#7b4fb3", "#f2ecfa", [
-        "Re-open closed ZIPs", "STEP types, IFC elements", "Excel data rows, docx", "uniqueness, placeholders", "Nudge on failure (<= 8)"]),
+        "Re-open closed ZIPs", "STEP types, IFC elements",
+        "Excel data rows, docx uniqueness, placeholders", "Nudge on failure (<= 8)"]),
     ("5. Read-Only QA", "verify/verifier.py", "#d62728", "#fdecec", [
-        "Fresh-context verifier", "Units + hard constraints", "PASS, or fixes sent", "back to the worker"]),
+        "Fresh-context verifier", "Units + hard constraints",
+        "PASS, or fixes sent back to the worker"]),
   ]
   n = len(stages)
   gap = 40
@@ -151,9 +172,16 @@ def fig1(path: Path):
     d.text((x + 24, top + 26), title, font=font(32, True), fill=color)
     d.text((x + 24, top + 76), mod, font=font(22, mono=True), fill="#333333")
     d.line((x + 24, top + 118, x + bw - 24, top + 118), fill=color, width=2)
-    for j, line in enumerate(lines):
-      prefix = "  " if line.startswith("  ") else "• "
-      d.text((x + 24, top + 140 + j * 44), prefix + line.lstrip(), font=font(24), fill="#222222")
+    bullet_font = font(24)
+    bullet_w, _ = text_size(d, "• ", bullet_font)
+    wrap_w = bw - 48 - bullet_w
+    yy = top + 140
+    for item in lines:
+      wrapped = wrap_text(d, item, bullet_font, wrap_w)
+      for k, line in enumerate(wrapped):
+        prefix = "• " if k == 0 else "   "
+        d.text((x + 24, yy), prefix + line, font=bullet_font, fill="#222222")
+        yy += 44
     centers.append(x + bw // 2)
     if i < n - 1:
       ax = x + bw + 4
@@ -194,7 +222,7 @@ def fig1(path: Path):
 
 # ---------------------------------------------------------------- figure 2
 def fig2(rows, path: Path):
-  W, H = 2300, 1500
+  W, H = 2380, 1500
   img = Image.new("RGB", (W, H), "white")
   d = ImageDraw.Draw(img)
   d.text((60, 36), "Figure 2. PLE dev set (29 tasks): local dev score vs. cache-adjusted gpt-4.1-mini cost", font=font(40, True), fill="#1a1a1a")
@@ -269,7 +297,9 @@ def fig2(rows, path: Path):
     d.text((sx + 24, yy), f"{num[r['task']]:>2}", font=font(20, True, mono=True), fill=col)
     d.text((sx + 64, yy), r["task"], font=font(20), fill=col)
     d.text((sx + 500, yy), f"{r['score']:.4f}", font=font(20, mono=True), fill=col)
-    d.text((sx + 600, yy), f"${r['cost']:.2f}", font=font(20, mono=True), fill=col)
+    cost_lab = f"${r['cost']:.2f}"
+    cost_w, _ = text_size(d, cost_lab, font(20, mono=True))
+    d.text((W - 40 - 28 - cost_w, yy), cost_lab, font=font(20, mono=True), fill=col)
     yy += 33
 
   # legend + stats under key? place inside plot top-right where empty
