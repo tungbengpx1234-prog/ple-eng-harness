@@ -198,7 +198,7 @@ def fig2(rows, path: Path):
   img = Image.new("RGB", (W, H), "white")
   d = ImageDraw.Draw(img)
   d.text((60, 36), "Figure 2. PLE dev set (29 tasks): official score vs. cache-adjusted gpt-4.1-mini cost", font=font(40, True), fill="#1a1a1a")
-  d.text((60, 98), "Worker: openai/gpt-4.1-mini via local proxy (manifest alias gemini-4-neon is not a Gemini run). Cost from trajectory.json tokens at $0.40 / $0.10 / $1.60 per 1M. Numbers match the key.", font=font(22), fill="#444444")
+  d.text((60, 98), "Estimated cost, reported model: operator-reported gpt-4.1-mini worker via local alias proxy. Worker-only estimate from trajectory tokens at $0.40 / $0.10 / $1.60 per 1M; not an invoice.", font=font(22), fill="#444444")
 
   left, right, top, bottom = 170, 1560, 180, 1320
   xmax, ymax = 1.2, 0.20

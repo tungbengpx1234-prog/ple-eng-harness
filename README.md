@@ -45,10 +45,7 @@ This checkout's `submission.yaml` sets `model_api: google-cloud/gemini-4-neon` f
 
 ## Dev Artifacts, Provenance, and Cost
 
-The 29 local dev artifacts in `artifacts/` were **not** executed on a real Gemini/Vertex endpoint. They were run through a local OpenAI-compatible proxy with:
-
-- worker: `PROXY_TARGET_MODEL=gpt-4.1-mini` (`openai/gpt-4.1-mini`)
-- rubric judge: `PROXY_JUDGE_MODEL=gpt-4.1` (`openai/gpt-4.1`)
+The operator reports that the 29 dev runs used GPT-4.1-mini as worker and GPT-4.1 as rubric judge through a local alias proxy. This mapping has not been independently verified from retained upstream request logs or receipts. Costs are recomputed worker-only estimates at the stated GPT-4.1-mini rates, conditional on that reported mapping; they exclude judge usage and are not an invoice.
 
 The original proxy start command (secrets redacted) was:
 
@@ -57,13 +54,13 @@ MODEL_PROXY_KEY=[REDACTED] PROXY_TARGET_MODEL=gpt-4.1-mini PROXY_JUDGE_MODEL=gpt
   uv run python /tmp/ple_openai_proxy.py > /tmp/ple_proxy.log 2>&1
 ```
 
-That proxy ran on 2026-12-20 08:27Z–09:36Z. The proxy script and runtime log no longer exist on disk. The environment had an OpenAI API key and no Vertex credentials.
+That command was recorded as running on 2026-12-20 08:27Z–09:36Z. The original proxy script, runtime logs, and upstream receipts are not retained.
 
 `artifacts/manifest.json` and each `artifacts/*/trajectory.json` still record the alias `google-cloud/gemini-4-neon` / `gemini-4-neon`. That string is only the model alias sent to the local proxy. Those files were left untouched on purpose: artifact trajectories and `manifest.json` are not hand-edited. Scores, `ended` values, and token counts in those files remain the source of truth; only the recorded model name is the proxy alias.
 
-Worker token totals from `artifacts/*/trajectory.json` `final_metrics` (manifest has no per-task token fields): **72,679,762** prompt tokens, of which **69,870,336** were cached and **2,809,426** were uncached, plus **508,827** completion tokens. Judge tokens are not stored in the trajectories, so the costs below are worker-only.
+Worker token totals from `artifacts/*/trajectory.json` `final_metrics` (manifest has no per-task token fields): **72,679,762** prompt tokens, of which **69,870,336** were cached and **2,809,426** were uncached, plus **508,827** completion tokens. Judge tokens are not stored in the trajectories, so the costs below are worker-only estimates.
 
-Standard OpenAI `gpt-4.1-mini` prices used for the 29-task writeup (USD per 1M tokens):
+Standard OpenAI `gpt-4.1-mini` prices used for the 29-task writeup, conditional on the reported mapping (USD per 1M tokens):
 
 | Token class | Rate |
 |---|---|
@@ -78,7 +75,7 @@ cache_adjusted_usd = ((prompt - cached) * 0.40 + cached * 0.10 + completion * 1.
 uncached_usd       = (prompt * 0.40 + completion * 1.60) / 1_000_000
 ```
 
-Verified 29-task worker totals: **$8.92** cache-adjusted, **$29.89** if every prompt token is billed as uncached input, and **$2.53** on the 7 zero-score tasks. See [WRITEUP.md](WRITEUP.md) for the per-task table. Figures are regenerated with `python3 scripts/make_figures.py`.
+Estimated 29-task worker-only totals, conditional on the reported mapping: **$8.92** cache-adjusted, **$29.89** if every prompt token is billed as uncached input, and **$2.53** on the 7 zero-score tasks. These figures exclude judge usage and are not an invoice. See [docs/PROVENANCE.md](docs/PROVENANCE.md) for the per-task table and [WRITEUP.md](WRITEUP.md) for the writeup. Figures are regenerated with `python3 scripts/make_figures.py`.
 
 ## Configuration (`submission.yaml` `env`)
 
