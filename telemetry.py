@@ -67,6 +67,7 @@ class FailureCategory:
   CLEAN_PASS = "clean_pass"
   TIMEOUT = "timeout"
   BUDGET_CAP = "budget_cap"
+  TOKEN_CAP = "token_cap"
   STEP_LIMIT = "step_limit"
   LOOP_BROKEN = "loop_broken"
   MISSING_DELIVERABLE = "missing_deliverable"

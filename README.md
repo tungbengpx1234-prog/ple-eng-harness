@@ -47,9 +47,11 @@ No code changes are required to switch models — only `model_api` in `submissio
 |---|---|---|
 | `COMPACT_AT_TOKENS` | `150000` | Prompt token threshold to trigger context compaction |
 | `MAX_OUTPUT_TOKENS` | `32000` | Maximum completion tokens per turn |
-| `MAX_STEPS` | `80` | Hard step ceiling per task |
+| `MAX_STEPS` | `80` (Round 2 `submission.yaml`: `500`) | Hard step ceiling per task |
 | `MAX_VERIFY_ROUNDS` | `2` | Maximum independent verification rounds |
-| `MAX_TASK_BUDGET_USD` | `15.0` | Soft warning at 80%, clean wrap-up at 100% |
+| `MAX_TASK_BUDGET_USD` | `15.0` (Round 2 `submission.yaml`: `45.0`) | Soft warning at 80%, clean wrap-up at 100% |
+| `MAX_DELIVERABLE_NUDGES` | `3` (Round 2 `submission.yaml`: `8`) | Deliverable-gate nudges before the run ends with internal label `deliverable_invalid` |
+| `MAX_TASK_TOKENS` | `90000000` | Per-task clean stop when input + output + cache tokens reach this cap (`0` disables) |
 | `TOOL_RESULT_CHARS` | `24000` | Head+tail truncation cap for tool outputs |
 | `FINISH_MARGIN_SEC` | `600` | Time reserve for clean final summary (scaled on short tasks) |
 | `ENABLE_SURVEY` | `1` | Toggle Phase 1 deterministic workspace survey |

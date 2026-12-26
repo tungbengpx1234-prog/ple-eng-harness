@@ -141,6 +141,7 @@ class HarnessConfig:
   max_verifier_steps: int = 12
   max_deliverable_nudges: int = 3
   max_budget_usd: float = 15.0
+  max_task_tokens: int = 90_000_000
   tool_result_chars: int = 24_000
   finish_margin_sec: float = 600.0
   verify_reserve_sec: float = 300.0
@@ -173,6 +174,7 @@ class HarnessConfig:
             os.environ.get("MAX_DELIVERABLE_NUDGES", "3")
         ),
         max_budget_usd=float(os.environ.get("MAX_TASK_BUDGET_USD", "15.0")),
+        max_task_tokens=int(os.environ.get("MAX_TASK_TOKENS", "90000000")),
         tool_result_chars=int(os.environ.get("TOOL_RESULT_CHARS", "24000")),
         finish_margin_sec=float(os.environ.get("FINISH_MARGIN_SEC", "600")),
         verify_reserve_sec=float(os.environ.get("VERIFY_RESERVE_SEC", "300")),
@@ -527,11 +529,68 @@ def chat_usage(usage: Any) -> Any:
   )
   if details is not None:
     cached = getattr(details, "cached_tokens", 0) or 0
-  return types.SimpleNamespace(
+  normalized = types.SimpleNamespace(
       prompt_tokens=prompt,
       completion_tokens=completion,
       prompt_tokens_details=types.SimpleNamespace(cached_tokens=cached),
   )
+  # Keep the provider's original usage so separately reported cache fields
+  # (cache reads/writes) stay visible to the per-task token cap.
+  normalized.raw_usage = usage
+  return normalized
+
+
+def _usage_get(obj: Any, name: str) -> Any:
+  if obj is None:
+    return None
+  if isinstance(obj, dict):
+    return obj.get(name)
+  return getattr(obj, name, None)
+
+
+def _usage_int(obj: Any, name: str) -> int:
+  try:
+    return max(0, int(_usage_get(obj, name) or 0))
+  except (TypeError, ValueError):
+    return 0
+
+
+# Cache token fields a provider may report separately from input tokens
+# (Anthropic-style accounting). OpenAI-style `cached_tokens` / `cache_write_tokens`
+# live inside *_details and are already part of prompt/input tokens.
+_SEPARATE_CACHE_FIELDS = (
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_tokens",
+    "cache_creation_tokens",
+)
+
+
+def counted_tokens_for_cap(usage: Any) -> int:
+  """Tokens of one model call counted toward the per-task token cap.
+
+  Counts input + output, including cached tokens. When the provider reports
+  cache reads/writes as separate top-level fields (not included in input
+  tokens), those are added as well, so cache tokens are never excluded.
+  """
+  if usage is None:
+    return 0
+  raw = _usage_get(usage, "raw_usage") or usage
+  prompt = _usage_get(raw, "prompt_tokens")
+  if prompt is None:
+    prompt = _usage_get(raw, "input_tokens")
+  completion = _usage_get(raw, "completion_tokens")
+  if completion is None:
+    completion = _usage_get(raw, "output_tokens")
+  total = 0
+  for v in (prompt, completion):
+    try:
+      total += max(0, int(v or 0))
+    except (TypeError, ValueError):
+      pass
+  for name in _SEPARATE_CACHE_FIELDS:
+    total += _usage_int(raw, name)
+  return total
 
 
 class MCPServer(taskbridge.MCPClient):
@@ -684,6 +743,7 @@ class EngineeringHarness:
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
+    self.counted_tokens = 0
     self.output_ceiling = self.config.max_output_tokens
     self.context_window: int | None = None
     self.max_output = self.output_ceiling
@@ -763,6 +823,22 @@ class EngineeringHarness:
       self.telemetry.persist(self.config.telemetry_log_path)
     return text or self.session.final_message
 
+  def token_cap_reached(self) -> bool:
+    cap = self.config.max_task_tokens
+    return cap > 0 and self.counted_tokens >= cap
+
+  async def _stop_on_token_cap(self, work_t0: float) -> str:
+    self.telemetry.record_phase("work", time.time() - work_t0)
+    self.telemetry.add_failure(FailureCategory.TOKEN_CAP)
+    await self.session.log(
+        f"Token cap reached ({self.counted_tokens} >="
+        f" {self.config.max_task_tokens} tokens, including cache tokens);"
+        " stopping cleanly."
+    )
+    return await self._finalize_and_log(
+        self.session.final_message, FailureCategory.TOKEN_CAP
+    )
+
   async def _worker_loop(self) -> str:
     nudges = 0
     deliverable_nudges = 0
@@ -770,6 +846,11 @@ class EngineeringHarness:
     work_t0 = time.time()
 
     while True:
+      if self.token_cap_reached():
+        # Clean stop: no extra model call, keep the deliverables on disk and
+        # the last summary; the run ends and is submitted as usual.
+        return await self._stop_on_token_cap(work_t0)
+
       decision = self.budget.check(
           step_count=self.telemetry.step_count,
           cost_usd=self.telemetry.estimated_cost_usd,
@@ -780,7 +861,11 @@ class EngineeringHarness:
         self.telemetry.record_phase("work", time.time() - work_t0)
         if decision.failure_category:
           self.telemetry.add_failure(decision.failure_category)
-        summary = await self.finish(decision.reason)
+        summary = (
+            self.session.final_message
+            if self.token_cap_reached()
+            else await self.finish(decision.reason)
+        )
         return await self._finalize_and_log(summary, decision.failure_category or "stopped")
 
       if decision.warning:
@@ -834,6 +919,8 @@ class EngineeringHarness:
 
       # Model wants to finish (no tool calls)
       if not reply.calls:
+        if self.token_cap_reached():
+          return await self._stop_on_token_cap(work_t0)
         if visible(reply.text) and reply.finish == "length":
           nudges, head = 0, head + reply.text
           self.messages.append({
@@ -1031,8 +1118,12 @@ class EngineeringHarness:
       if loop_abort:
         self.telemetry.record_phase("work", time.time() - work_t0)
         self.telemetry.add_failure(FailureCategory.LOOP_BROKEN)
-        summary = await self.finish(
-            "Repeated tool loop detected; stopping work to preserve budget."
+        summary = (
+            self.session.final_message
+            if self.token_cap_reached()
+            else await self.finish(
+                "Repeated tool loop detected; stopping work to preserve budget."
+            )
         )
         return await self._finalize_and_log(summary, FailureCategory.LOOP_BROKEN)
 
@@ -1076,6 +1167,8 @@ class EngineeringHarness:
 
     last_text = ""
     for _ in range(self.config.max_verifier_steps):
+      if self.token_cap_reached():
+        break
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
         break
@@ -1487,6 +1580,7 @@ class EngineeringHarness:
     )
     self.prompt_tokens = p
     self.telemetry.record_llm_usage(p, c, cached)
+    self.counted_tokens += counted_tokens_for_cap(reply.usage)
     await self.session.usage(self.config.model_name, p, c, cached)
 
   async def run_tool(
@@ -1694,6 +1788,8 @@ elif ext == ".zip":
         return True
 
     # Full summary compaction
+    if self.token_cap_reached():
+      return trimmed
     summary_msgs = list(self.messages) + [
         {"role": "user", "content": SUMMARY_PROMPT}
     ]

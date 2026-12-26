@@ -239,7 +239,7 @@ def test_submission_yaml_valid_with_kit_spec():
   raw = (HARNESS_ROOT / "submission.yaml").read_text(encoding="utf-8")
   sub = kit_spec.parse(raw)
   assert sub.name == "ple-eng-harness"
-  assert sub.model.api == "google-cloud/gemini-4-neon"
+  assert sub.model.api == "google-cloud/claude-opus-5-5"
   assert "serve.py" in sub.serve
 
   # Verify clean switching to Stage 2 hydrogen & local OpenAI without code hacks
@@ -1767,3 +1767,171 @@ async def test_chat_stream_eof_without_finish_reason_raises_and_skips_tool_dispa
   )
   assert "read_file" not in dispatched
   assert agent.telemetry.termination_reason == FailureCategory.API_ERROR
+
+
+# ---------------------------------------------------------------------------
+# Round 2 limits and the per-task 90M token cap (mock client only, 0 USD)
+# ---------------------------------------------------------------------------
+
+
+def test_round2_submission_limits_and_token_cap_default(monkeypatch):
+  data = yaml.safe_load((HARNESS_ROOT / "submission.yaml").read_text(encoding="utf-8"))
+  env = data["env"]
+  assert str(env["MAX_TASK_BUDGET_USD"]) == "45.0"
+  assert str(env["MAX_STEPS"]) == "500"
+  assert str(env["MAX_DELIVERABLE_NUDGES"]) == "8"
+  assert str(env["MAX_TASK_TOKENS"]) == "90000000"
+  assert data["model_api"] == "google-cloud/claude-opus-5-5"
+  for key in ("MAX_TASK_TOKENS", "MAX_STEPS", "MAX_TASK_BUDGET_USD", "MAX_DELIVERABLE_NUDGES"):
+    monkeypatch.delenv(key, raising=False)
+  cfg = harness.HarnessConfig.from_env()
+  assert cfg.max_task_tokens == 90_000_000
+
+
+def test_counted_tokens_include_cache_without_double_counting():
+  # OpenAI-style: cached and cache-write tokens are part of prompt_tokens.
+  openai_style = types.SimpleNamespace(
+      prompt_tokens=1_000,
+      completion_tokens=100,
+      prompt_tokens_details=types.SimpleNamespace(
+          cached_tokens=800, cache_write_tokens=150
+      ),
+  )
+  assert harness.counted_tokens_for_cap(openai_style) == 1_100
+  # Responses-style normalized usage keeps the raw object.
+  raw = types.SimpleNamespace(
+      input_tokens=2_000,
+      output_tokens=50,
+      input_tokens_details=types.SimpleNamespace(cached_tokens=1_500, cache_write_tokens=300),
+  )
+  assert harness.counted_tokens_for_cap(harness.chat_usage(raw)) == 2_050
+  # Anthropic-style: cache reads/writes reported separately from input tokens.
+  anthropic_style = {
+      "input_tokens": 100,
+      "output_tokens": 20,
+      "cache_read_input_tokens": 5_000,
+      "cache_creation_input_tokens": 700,
+  }
+  assert harness.counted_tokens_for_cap(anthropic_style) == 5_820
+  assert harness.counted_tokens_for_cap(None) == 0
+
+
+def _tool_turn(i: int, usage):
+  return {
+      "tool_calls": [{
+          "id": f"c{i}",
+          "name": "write_file",
+          "arguments": {"path": f"notes_{i}.txt", "content": f"note {i}\n"},
+      }],
+      "usage": usage,
+  }
+
+
+class _UsageClient(FakeOpenAIClient):
+  """Fake client whose scripted usage may be a raw usage object."""
+
+  async def _chat_create(self, **kwargs):
+    self.calls.append({"api": "chat", **kwargs})
+    turn = self.turns.pop(0)
+    usage = turn.get("usage")
+    if isinstance(usage, tuple) or usage is None:
+      return await super()._chat_create(**{**kwargs})  # pragma: no cover
+    chunk = _make_chunk(
+        content=turn.get("content", ""),
+        tool_calls=turn.get("tool_calls"),
+        finish_reason="tool_calls" if turn.get("tool_calls") else "stop",
+    )
+    chunk.usage = usage
+    return FakeStream([chunk])
+
+
+async def _run_token_cap(
+    tmp_path, turns, cap, client_cls=FakeOpenAIClient, gates: bool = True
+):
+  session = LocalFakeSession(tmp_path, "Write the report to `output/report.md`.")
+  cfg = harness.HarnessConfig(
+      model_api="google-cloud/claude-opus-5-5",
+      model_name="claude-opus-5-5",
+      enable_survey=False,
+      enable_deliverable_check=gates,
+      enable_verifier=gates,
+      max_task_tokens=cap,
+      max_steps=500,
+      max_budget_usd=1e9,  # isolate the token cap from the USD cap
+  )
+  client = client_cls(turns)
+  agent = harness.EngineeringHarness(session, config=cfg, client=client)
+  final = await agent.run()
+  return agent, client, final
+
+
+async def test_token_cap_stops_cleanly_when_cache_pushes_total_to_90m(tmp_path):
+  # Each call: 20M prompt (of which 19M cached) + 1M completion = 21M counted.
+  # Without counting cached tokens the prompt would be only 1M uncached.
+  usage = (20_000_000, 1_000_000, 19_000_000)
+  turns = [_tool_turn(i, usage) for i in range(10)]
+  agent, client, final = await _run_token_cap(tmp_path, turns, 90_000_000)
+  # 4 calls = 84M (< 90M, continues); 5th call = 105M (>= 90M) -> stop.
+  assert len(client.calls) == 5
+  assert agent.counted_tokens == 105_000_000
+  assert agent.telemetry.termination_reason == "token_cap"
+  assert "token_cap" in agent.telemetry.failure_categories
+  assert any("including cache tokens" in m for m in agent.session.logs)
+
+
+async def test_token_cap_stops_exactly_at_90m(tmp_path):
+  usage = (29_000_000, 1_000_000, 28_000_000)  # 30M per call
+  turns = [_tool_turn(i, usage) for i in range(6)]
+  agent, client, _ = await _run_token_cap(tmp_path, turns, 90_000_000)
+  assert len(client.calls) == 3
+  assert agent.counted_tokens == 90_000_000
+  assert agent.telemetry.termination_reason == "token_cap"
+
+
+async def test_token_cap_not_triggered_below_90m(tmp_path):
+  usage = (29_000_000, 1_000_000, 28_000_000)
+  turns = [
+      _tool_turn(0, usage),
+      {
+          "tool_calls": [{
+              "id": "w",
+              "name": "write_file",
+              "arguments": {"path": "output/report.md", "content": "Report body\n"},
+          }],
+          "usage": usage,
+      },
+      {"content": "Done. output/report.md written.", "usage": (1_000, 100, 900)},
+      {"content": "PASS", "usage": (1_000, 100, 900)},
+      {"content": "PASS", "usage": (1_000, 100, 900)},
+  ]
+  agent, client, final = await _run_token_cap(tmp_path, turns, 90_000_000, gates=False)
+  assert 60_000_000 < agent.counted_tokens < 90_000_000
+  assert agent.telemetry.termination_reason != "token_cap"
+  assert "Done. output/report.md written." in final
+
+
+async def test_token_cap_counts_separate_anthropic_cache_fields(tmp_path):
+  usage = {
+      "input_tokens": 1_000_000,
+      "output_tokens": 1_000_000,
+      "cache_read_input_tokens": 43_000_000,
+      "cache_creation_input_tokens": 1_000_000,
+  }  # 46M per call if cache is counted; 2M if not
+  turns = [_tool_turn(i, usage) for i in range(5)]
+  agent, client, _ = await _run_token_cap(
+      tmp_path, turns, 90_000_000, client_cls=_UsageClient
+  )
+  assert len(client.calls) == 2
+  assert agent.counted_tokens == 92_000_000
+  assert agent.telemetry.termination_reason == "token_cap"
+
+
+async def test_token_cap_stops_before_verifier_calls(tmp_path):
+  (tmp_path / "output").mkdir()
+  (tmp_path / "output" / "report.md").write_text("Report body\n", encoding="utf-8")
+  turns = [{"content": "Done. output/report.md written.", "usage": (89_000_000, 1_000_000, 80_000_000)}]
+  turns += [{"content": "PASS", "usage": (10, 10, 0)} for _ in range(4)]
+  agent, client, final = await _run_token_cap(tmp_path, turns, 90_000_000)
+  assert len(client.calls) == 1
+  assert agent.telemetry.termination_reason == "token_cap"
+  assert "Done. output/report.md written." in final
