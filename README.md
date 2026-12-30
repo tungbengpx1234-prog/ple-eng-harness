@@ -69,4 +69,8 @@ uv run python -m kit check ../../harness --no-smoke
 
 ## License
 
-Apache License 2.0 — see [LICENSE](LICENSE).
+The harness code of this project is licensed under the Apache License 2.0 — see [LICENSE](LICENSE). That license applies only to our harness code and does not extend to the benchmark environment data or other third-party material in `artifacts/`.
+
+These files were exported from PLE development environments and include third-party samples and run-generated state. They are stored under `artifacts/`, including `wiki_dump.sql`, `nextcloud.db`, and all files in the `.apps_data/` directories. Source: **Physical-Engineering's Last Exam (PLE), published by Google**: [google/physical-engineerings-last-exam](https://huggingface.co/datasets/google/physical-engineerings-last-exam). The PLE dev tasks are licensed under [Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/). The files here are the state exported after evaluation runs and may differ from the original dataset. Default application samples and other third-party material within that environment retain their original licenses.
+
+See the [Hugging Face dataset card and its access terms](https://huggingface.co/datasets/google/physical-engineerings-last-exam) and the [Kaggle competition rules](https://www.kaggle.com/competitions/physical-engineerings-last-exam/rules) for restrictions on access, redistribution, and use, and see [Third-party data notice](licenses/LICENSE.md) for the full attribution. This attribution does not grant additional rights to the data.
